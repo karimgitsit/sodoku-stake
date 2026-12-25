@@ -330,7 +330,7 @@ export function HomeScreen() {
             <p className="text-xs text-muted">Failed Yesterday</p>
           </div>
           <div className="text-center">
-            <p className="text-2xl font-bold text-success">${prizePool > 0 ? prizePool.toFixed(2) : '10.00'}</p>
+            <p className="text-2xl font-bold text-success">${prizePool.toFixed(2)}</p>
             <p className="text-xs text-muted">Prize Pool</p>
           </div>
         </div>
