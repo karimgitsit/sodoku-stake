@@ -433,7 +433,7 @@ async function payAndConfirm(
   description: string,
   toAddress?: string
 ): Promise<PaymentResult> {
-  const key = [puzzleDate, userId, type, target].join('|');
+  const key = [userId, type, target].join('|');
   let sent: SentPayment | undefined = loadUnconfirmedPayments()[key];
 
   if (!sent) {
@@ -449,8 +449,7 @@ async function payAndConfirm(
     if (!payResult.success) return { success: false, error: payResult.error };
 
     sent = { reference: initResult.reference!, transactionId: payResult.transactionId! };
-    const todays = Object.entries(loadUnconfirmedPayments()).filter(([k]) => k.startsWith(`${puzzleDate}|`));
-    saveUnconfirmedPayments({ ...Object.fromEntries(todays), [key]: sent });
+    saveUnconfirmedPayments({ ...loadUnconfirmedPayments(), [key]: sent });
   }
 
   const { unresolved, ...confirmResult } = await confirmPayment(sent.reference, sent.transactionId);
@@ -494,7 +493,7 @@ export function payRevealFee(
     'reveal',
     userId,
     puzzleDate,
-    `${cellPosition.row},${cellPosition.col}`,
+    `${puzzleDate},${cellPosition.row},${cellPosition.col}`,
     { cellPosition },
     'Sodoku Stake - Reveal Cell',
     DEVELOPER_WALLET // Revenue goes directly to developer, not the prize pool
