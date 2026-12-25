@@ -219,17 +219,11 @@ interface GameState {
   walletAddress: string | null;
   currentStreak: number;
   hasStreakInsurance: boolean;
-  referralCode: string | null;
-  referralEarnings: number;
-  totalReferrals: number;
   setUserInfo: (info: { 
     username: string; 
     walletAddress: string; 
     streak: number; 
     insurance: boolean;
-    referralCode?: string;
-    referralEarnings?: number;
-    totalReferrals?: number;
   }) => void;
 
   // Stats
@@ -346,9 +340,6 @@ export const useGameStore = create<GameState>((set, get) => ({
   walletAddress: null,
   currentStreak: 0,
   hasStreakInsurance: false,
-  referralCode: null,
-  referralEarnings: 0,
-  totalReferrals: 0,
 
   // Stats
   todayPlayers: 0,
@@ -831,9 +822,6 @@ export const useGameStore = create<GameState>((set, get) => ({
     walletAddress: info.walletAddress,
     currentStreak: info.streak,
     hasStreakInsurance: info.insurance,
-    referralCode: info.referralCode || null,
-    referralEarnings: info.referralEarnings || 0,
-    totalReferrals: info.totalReferrals || 0,
   }),
 
   setTodayStats: (stats) => set({
