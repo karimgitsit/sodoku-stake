@@ -12,7 +12,7 @@ import { useEffect, useState } from 'react';
 
 export function App() {
   const { currentScreen, setUserInfo, setTodayStats } = useGameStore();
-  const { username: miniKitUsername, walletAddress: miniKitWalletAddress } = useWallet();
+  const { user, username } = useWallet();
   const [referralProcessed, setReferralProcessed] = useState(false);
 
   // Handle incoming referral code from URL
@@ -52,18 +52,18 @@ export function App() {
 
   // Initialize user info from MiniKit when available
   useEffect(() => {
-    // Set user info from MiniKit (or defaults)
-    // The actual values come from World App via MiniKitProvider
+    // The username can arrive after the streak has loaded, so keep the streak
+    const { currentStreak, hasStreakInsurance } = useGameStore.getState();
     setUserInfo({
-      username: miniKitUsername || 'Player',
-      walletAddress: miniKitWalletAddress || '',
-      streak: 0, // Will be updated from API when user plays
-      insurance: false,
+      username: username || 'Player',
+      walletAddress: user?.walletAddress || '',
+      streak: currentStreak,
+      insurance: hasStreakInsurance,
     });
 
     // Stats will be fetched from API by HomeScreen
     // Don't set fake mock data here
-  }, [setUserInfo, miniKitUsername, miniKitWalletAddress]);
+  }, [setUserInfo, username, user]);
 
   const renderScreen = () => {
     switch (currentScreen) {

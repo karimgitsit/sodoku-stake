@@ -1,0 +1,128 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { NextResponse, type NextRequest } from 'next/server';
+import { createPublicClient, http } from 'viem';
+import { worldchain } from 'viem/chains';
+import { verifySiweMessage } from '@worldcoin/minikit-js/siwe';
+import { getOrCreateUser, getUserById } from '@/lib/db';
+import { getServerClient } from '@/lib/supabase';
+import type { User } from '@/types/database';
+
+type TokenPurpose = 'session' | 'nonce';
+
+export const SESSION_COOKIE = 'sodoku_session';
+export const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
+export const NONCE_COOKIE = 'sodoku_nonce';
+export const NONCE_TTL_SECONDS = 10 * 60;
+
+const WALLET_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
+
+export function cookieOptions(maxAge: number) {
+  return {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax' as const,
+    path: '/',
+    maxAge,
+  };
+}
+
+// A separate key per purpose stops a nonce cookie from being accepted as a session.
+function sign(purpose: TokenPurpose, payload: string): Buffer {
+  const secret =
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    (process.env.NODE_ENV === 'development' ? 'sodoku-stake-development-only' : '');
+  if (!secret) {
+    throw new Error('SUPABASE_SERVICE_ROLE_KEY is required to sign sessions');
+  }
+  const key = createHmac('sha256', secret).update(`sodoku-stake:${purpose}`).digest();
+  return createHmac('sha256', key).update(payload).digest();
+}
+
+export function createToken(purpose: TokenPurpose, value: string, ttlSeconds: number): string {
+  const expiresAt = Date.now() + ttlSeconds * 1000;
+  const payload = Buffer.from(JSON.stringify({ value, expiresAt })).toString('base64url');
+  return `${payload}.${sign(purpose, payload).toString('base64url')}`;
+}
+
+export function readToken(purpose: TokenPurpose, token: string | undefined): string | null {
+  const [payload, signature] = token?.split('.') ?? [];
+  if (!payload || !signature) return null;
+
+  const expected = sign(purpose, payload);
+  const actual = Buffer.from(signature, 'base64url');
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
+
+  const { value, expiresAt } = JSON.parse(Buffer.from(payload, 'base64url').toString());
+  return expiresAt > Date.now() ? value : null;
+}
+
+export async function getSessionUser(request: NextRequest): Promise<User | null> {
+  const userId = readToken('session', request.cookies.get(SESSION_COOKIE)?.value);
+  return userId ? getUserById(userId) : null;
+}
+
+export function notSignedInResponse() {
+  return NextResponse.json(
+    { error: 'Please sign in to continue.', code: 'not_signed_in' },
+    { status: 401 }
+  );
+}
+
+export function toPublicUser(user: User) {
+  return { id: user.id, username: user.username, walletAddress: user.wallet_address };
+}
+
+export async function verifyWalletSignature(
+  payload: { address: string; message: string; signature: string },
+  nonce: string,
+  host: string | null
+): Promise<boolean> {
+  if (!WALLET_ADDRESS.test(payload.address)) return false;
+
+  try {
+    const client = createPublicClient({
+      chain: worldchain,
+      transport: http(process.env.WORLD_CHAIN_RPC_URL, { timeout: 5_000, retryCount: 1 }),
+    });
+    const { isValid, siweMessageData } = await verifySiweMessage(
+      payload,
+      nonce,
+      undefined,
+      undefined,
+      client
+    );
+    // verifySiweMessage ignores the domain, so a signature given to another site would pass without this.
+    return isValid && siweMessageData.domain.replace(/^https?:\/\//, '') === host;
+  } catch (error) {
+    console.warn('[Auth] Wallet signature rejected:', error);
+    return false;
+  }
+}
+
+export async function getUserForWallet(address: string): Promise<User> {
+  if (!WALLET_ADDRESS.test(address)) {
+    throw new Error('Invalid wallet address');
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const db = getServerClient() as any;
+  if (db) {
+    // Existing players are keyed by World ID hash, so they can only be recognised by their wallet.
+    const { data, error } = await db
+      .from('users')
+      .select('*')
+      .ilike('wallet_address', address)
+      .order('last_played_date', { ascending: false, nullsFirst: false })
+      .order('total_games_played', { ascending: false })
+      .limit(1);
+    if (error) {
+      throw new Error(`Wallet lookup failed: ${error.message}`);
+    }
+    if (data.length > 0) return data[0] as User;
+  } else if (process.env.NODE_ENV !== 'development') {
+    throw new Error('Database is not configured');
+  }
+
+  const wallet = address.toLowerCase();
+  return getOrCreateUser(`wallet:${wallet}`, undefined, wallet);
+}

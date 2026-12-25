@@ -1,9 +1,9 @@
 /**
  * User Stats API
  * 
- * GET /api/user/stats?userId=XXXXX
+ * GET /api/user/stats
  * 
- * Returns comprehensive user statistics including:
+ * Returns the signed-in user's statistics including:
  * - Total games played
  * - Total wins
  * - Win rate
@@ -15,32 +15,16 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { getUserById, getLeaderboard } from '@/lib/db';
+import { getSessionUser, notSignedInResponse } from '@/lib/auth';
+import { getLeaderboard } from '@/lib/db';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
 export async function GET(request: NextRequest) {
   try {
-    const { searchParams } = new URL(request.url);
-    const userId = searchParams.get('userId');
-
-    if (!userId) {
-      return NextResponse.json(
-        { error: 'User ID is required' },
-        { status: 400 }
-      );
-    }
-
-    // Get user from database
-    const user = await getUserById(userId);
-    
-    if (!user) {
-      return NextResponse.json(
-        { error: 'User not found' },
-        { status: 404 }
-      );
-    }
+    const user = await getSessionUser(request);
+    if (!user) return notSignedInResponse();
 
     // Calculate win rate
     const totalGames = user.total_games_played || 0;
@@ -53,7 +37,7 @@ export async function GET(request: NextRequest) {
     let rank = 0;
     
     for (let i = 0; i < topEarners.length; i++) {
-      if (topEarners[i].id === userId) {
+      if (topEarners[i].id === user.id) {
         rank = i + 1;
         break;
       }

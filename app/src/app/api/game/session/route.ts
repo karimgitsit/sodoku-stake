@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getOrCreateUser, getUserEntry, getOrCreateDailyPuzzle } from '@/lib/db';
+import { getSessionUser, notSignedInResponse } from '@/lib/auth';
+import { getUserEntry, getOrCreateDailyPuzzle } from '@/lib/db';
 import { getTodayDate } from '@/lib/supabase';
 import { applyVariantMapping } from '@/lib/variant';
 
@@ -11,14 +12,11 @@ import { applyVariantMapping } from '@/lib/variant';
  * 
  * This prevents users from having to pay again if they quit mid-game.
  * 
- * Query params:
- * - userId: User's unique identifier (World ID nullifier hash)
- * 
  * Response:
  * - hasSession: boolean - whether user has an active game today
+ * - date: today's puzzle date
  * - If hasSession is true, also returns:
  *   - puzzle: 9x9 grid with user's variant
- *   - date: The puzzle date
  *   - difficulty: Puzzle difficulty level
  *   - entryId: Game entry ID
  *   - status: 'in_progress' | 'won' | 'lost'
@@ -28,22 +26,11 @@ import { applyVariantMapping } from '@/lib/variant';
  */
 export async function GET(request: NextRequest) {
   try {
-    const { searchParams } = new URL(request.url);
-    const worldIdHash = searchParams.get('userId');
-
-    // Validate userId
-    if (!worldIdHash) {
-      return NextResponse.json(
-        { error: 'Missing userId parameter' },
-        { status: 400 }
-      );
-    }
+    const user = await getSessionUser(request);
+    if (!user) return notSignedInResponse();
 
     const today = getTodayDate();
 
-    // Get or create user
-    const user = await getOrCreateUser(worldIdHash);
-    
     // Check if user already has an entry for today
     const entry = await getUserEntry(user.id, today);
     
@@ -53,6 +40,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({
         success: true,
         hasSession: false,
+        date: today,
         userStats: {
           currentStreak: user.current_streak || 0,
           longestStreak: user.longest_streak || 0,

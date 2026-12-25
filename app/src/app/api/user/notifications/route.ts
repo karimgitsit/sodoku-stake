@@ -1,21 +1,15 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
+import { getSessionUser, notSignedInResponse } from '@/lib/auth';
 import { getServerClient } from '@/lib/supabase';
 
 /**
  * GET /api/user/notifications
  * Fetch user's notification preferences
  */
-export async function GET(request: Request) {
+export async function GET(request: NextRequest) {
   try {
-    const { searchParams } = new URL(request.url);
-    const userId = searchParams.get('userId');
-
-    if (!userId) {
-      return NextResponse.json(
-        { error: 'userId is required' },
-        { status: 400 }
-      );
-    }
+    const sessionUser = await getSessionUser(request);
+    if (!sessionUser) return notSignedInResponse();
 
     const supabase = getServerClient();
     
@@ -44,7 +38,7 @@ export async function GET(request: Request) {
         notify_reminders,
         notify_results
       `)
-      .eq('id', userId)
+      .eq('id', sessionUser.id)
       .single();
 
     if (error) {
@@ -84,11 +78,13 @@ export async function GET(request: Request) {
  * POST /api/user/notifications
  * Update user's notification preferences
  */
-export async function POST(request: Request) {
+export async function POST(request: NextRequest) {
   try {
+    const sessionUser = await getSessionUser(request);
+    if (!sessionUser) return notSignedInResponse();
+
     const body = await request.json();
     const { 
-      userId,
       notifications_enabled,
       notify_streak_risk,
       notify_achievements,
@@ -96,13 +92,6 @@ export async function POST(request: Request) {
       notify_reminders,
       notify_results,
     } = body;
-
-    if (!userId) {
-      return NextResponse.json(
-        { error: 'userId is required' },
-        { status: 400 }
-      );
-    }
 
     const supabase = getServerClient();
     
@@ -137,7 +126,7 @@ export async function POST(request: Request) {
         ...updateData,
         updated_at: new Date().toISOString(),
       })
-      .eq('id', userId);
+      .eq('id', sessionUser.id);
 
     if (error) {
       console.error('[API] Failed to update notification preferences:', error);
@@ -147,7 +136,7 @@ export async function POST(request: Request) {
       );
     }
 
-    console.log(`[API] Updated notification preferences for user ${userId.substring(0, 8)}...`);
+    console.log(`[API] Updated notification preferences for user ${sessionUser.id.substring(0, 8)}...`);
 
     return NextResponse.json({ success: true });
 
