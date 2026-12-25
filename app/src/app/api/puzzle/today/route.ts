@@ -1,32 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getOrCreateDailyPuzzle, getOrCreateUser, getUserEntry } from '@/lib/db';
+import { getOrCreateDailyPuzzle, getUserEntry } from '@/lib/db';
+import { getSessionUser, notSignedInResponse } from '@/lib/auth';
 import { getTodayDate } from '@/lib/supabase';
 import { applyVariantMapping } from '@/lib/variant';
 
 /**
  * GET /api/puzzle/today
  *
- * Returns the user's personalized puzzle variant for today if - and only if -
+ * Returns the signed-in user's personalized puzzle variant for today if - and only if -
  * they already have a paid entry for today. Entry creation only happens via
  * /api/payment/confirm. Auto-creating an entry here would bypass payment and
  * also collide with the "already has entry" guard in /api/payment/initiate,
  * blocking legitimate payments.
- *
- * Query params:
- * - userId: User's World ID nullifier hash
  */
 export async function GET(request: NextRequest) {
   try {
-    const { searchParams } = new URL(request.url);
-    const worldIdHash = searchParams.get('userId');
-
-    if (!worldIdHash) {
-      return NextResponse.json({ error: 'Missing userId parameter' }, { status: 400 });
-    }
+    const user = await getSessionUser(request);
+    if (!user) return notSignedInResponse();
 
     const today = getTodayDate();
-
-    const user = await getOrCreateUser(worldIdHash);
     const entry = await getUserEntry(user.id, today);
 
     if (!entry) {

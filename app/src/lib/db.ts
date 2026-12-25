@@ -170,6 +170,10 @@ export async function getOrCreateUser(
     .single();
   
   if (error) {
+    // Two first requests can race; the other one may have created the row
+    const { data: racedUser } = await db.from('users').select('*').eq('world_id_hash', worldIdHash).maybeSingle();
+    if (racedUser) return racedUser as User;
+
     console.error('[DB] Error creating user:', error);
     throw new Error('Failed to create user');
   }
@@ -188,13 +192,18 @@ export async function getUserById(userId: string): Promise<User | null> {
   const db = supabase as any;
   
   // First try to find by id (UUID)
-  const { data: byId } = await db.from('users').select('*').eq('id', userId).single();
+  const { data: byId, error: byIdError } = await db.from('users').select('*').eq('id', userId).maybeSingle();
   if (byId) {
     return byId as User;
   }
+  // 22P02: not a UUID, so it can only be a hash
+  if (byIdError && byIdError.code !== '22P02') {
+    throw new Error(`Failed to read user: ${byIdError.message}`);
+  }
   
   // If not found, try by world_id_hash (for when nullifier hash is passed)
-  const { data: byHash } = await db.from('users').select('*').eq('world_id_hash', userId).single();
+  const { data: byHash, error: byHashError } = await db.from('users').select('*').eq('world_id_hash', userId).maybeSingle();
+  if (byHashError) throw new Error(`Failed to read user: ${byHashError.message}`);
   return byHash as User | null;
 }
 
@@ -307,20 +316,18 @@ export async function getOrCreateDailyPuzzle(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const db = supabase as any;
   
-  const { data: existingPuzzle } = await db
-    .from('daily_puzzles')
-    .select('*')
-    .eq('date', date)
-    .single();
-  
-  if (existingPuzzle) {
-    return {
-      puzzle: existingPuzzle.base_puzzle as number[][],
-      solution: existingPuzzle.base_solution as number[][],
-      difficulty: existingPuzzle.difficulty,
-      puzzleId: existingPuzzle.id,
+  const findPuzzle = async () => {
+    const { data } = await db.from('daily_puzzles').select('*').eq('date', date).maybeSingle();
+    return data && {
+      puzzle: data.base_puzzle as number[][],
+      solution: data.base_solution as number[][],
+      difficulty: data.difficulty as string,
+      puzzleId: data.id as string,
     };
-  }
+  };
+
+  const existingPuzzle = await findPuzzle();
+  if (existingPuzzle) return existingPuzzle;
   
   console.log(`[DB] Generating new ${selectedDifficulty} puzzle for ${date}`);
   const sudoku = getSudoku(selectedDifficulty);
@@ -340,6 +347,10 @@ export async function getOrCreateDailyPuzzle(
     .single();
   
   if (error) {
+    // The day's first requests can race; every player must get the puzzle that was saved
+    const racedPuzzle = await findPuzzle();
+    if (racedPuzzle) return racedPuzzle;
+
     console.error('[DB] Error creating puzzle:', error);
     throw new Error('Failed to create puzzle');
   }
@@ -425,12 +436,15 @@ export async function getUserEntry(userId: string, puzzleDate: string): Promise<
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const db = supabase as any;
-  const { data } = await db
+  const { data, error } = await db
     .from('game_entries')
     .select('*')
     .eq('user_id', userId)
     .eq('puzzle_date', puzzleDate)
-    .single();
+    .maybeSingle();
+  
+  // "No entry" lets the player pay, so a failed read must not look like one
+  if (error) throw new Error(`Failed to read game entry: ${error.message}`);
   
   return data as GameEntry | null;
 }
@@ -507,6 +521,66 @@ export interface MistakeResult {
   gameLocked: boolean;
 }
 
+const COUNTER_UPDATE_ATTEMPTS = 5;
+
+interface MistakeCounters {
+  mistakes_count: number;
+  max_mistakes: number;
+  extra_lives_purchased: number;
+}
+
+/**
+ * Update an entry's mistake counters, retrying if another request changed them since they were read.
+ * Throws if the change could not be saved.
+ */
+async function updateMistakeCounters(
+  entryId: string,
+  change: (current: MistakeCounters) => MistakeCounters
+): Promise<MistakeResult> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const db = getDb() as any;
+  const columns = 'mistakes_count, max_mistakes, extra_lives_purchased';
+
+  for (let attempt = 0; attempt < COUNTER_UPDATE_ATTEMPTS; attempt++) {
+    const { data: row, error: readError } = await db
+      .from('game_entries')
+      .select(columns)
+      .eq('id', entryId)
+      .single();
+
+    if (readError) {
+      console.error('[DB] Error reading mistake counters:', readError);
+      continue;
+    }
+
+    const next = change({
+      mistakes_count: row.mistakes_count ?? 0,
+      max_mistakes: row.max_mistakes ?? 3,
+      extra_lives_purchased: row.extra_lives_purchased ?? 0,
+    });
+    const gameLocked = next.mistakes_count >= next.max_mistakes;
+
+    let update = db
+      .from('game_entries')
+      .update({ ...next, game_locked: gameLocked, updated_at: new Date().toISOString() })
+      .eq('id', entryId);
+    for (const column of ['mistakes_count', 'max_mistakes']) {
+      update = row[column] === null ? update.is(column, null) : update.eq(column, row[column]);
+    }
+    const { data: updatedRows, error: updateError } = await update.select('id');
+
+    if (updateError) {
+      console.error('[DB] Error updating mistake counters:', updateError);
+      continue;
+    }
+    if (updatedRows.length > 0) {
+      return { mistakesCount: next.mistakes_count, maxMistakes: next.max_mistakes, gameLocked };
+    }
+  }
+
+  throw new Error('Failed to update mistake counters');
+}
+
 /**
  * Record a mistake for a game entry and return the updated state.
  */
@@ -533,35 +607,11 @@ export async function recordMistake(entryId: string): Promise<MistakeResult> {
     };
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const db = supabase as any;
-  
-  // First, get current state
-  const { data: currentEntry } = await db
-    .from('game_entries')
-    .select('mistakes_count, max_mistakes')
-    .eq('id', entryId)
-    .single();
-  
-  const currentMistakes = (currentEntry?.mistakes_count || 0) + 1;
-  const maxMistakes = currentEntry?.max_mistakes || 3;
-  const gameLocked = currentMistakes >= maxMistakes;
-  
-  // Update the entry
-  await db
-    .from('game_entries')
-    .update({ 
-      mistakes_count: currentMistakes,
-      game_locked: gameLocked,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', entryId);
-  
-  return {
-    mistakesCount: currentMistakes,
-    maxMistakes,
-    gameLocked,
-  };
+  // Capped at the maximum, so simultaneous wrong guesses can't use up an extra life before it is bought
+  return updateMistakeCounters(entryId, current => ({
+    ...current,
+    mistakes_count: Math.max(current.mistakes_count, Math.min(current.mistakes_count + 1, current.max_mistakes)),
+  }));
 }
 
 /**
@@ -590,37 +640,11 @@ export async function addExtraLife(entryId: string): Promise<MistakeResult> {
     };
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const db = supabase as any;
-  
-  // First, get current state
-  const { data: currentEntry } = await db
-    .from('game_entries')
-    .select('mistakes_count, max_mistakes, extra_lives_purchased')
-    .eq('id', entryId)
-    .single();
-  
-  const currentMistakes = currentEntry?.mistakes_count || 0;
-  const newMaxMistakes = (currentEntry?.max_mistakes || 3) + 1;
-  const newExtraLives = (currentEntry?.extra_lives_purchased || 0) + 1;
-  const gameLocked = currentMistakes >= newMaxMistakes;
-  
-  // Update the entry
-  await db
-    .from('game_entries')
-    .update({ 
-      max_mistakes: newMaxMistakes,
-      extra_lives_purchased: newExtraLives,
-      game_locked: gameLocked,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', entryId);
-  
-  return {
-    mistakesCount: currentMistakes,
-    maxMistakes: newMaxMistakes,
-    gameLocked,
-  };
+  return updateMistakeCounters(entryId, current => ({
+    ...current,
+    max_mistakes: current.max_mistakes + 1,
+    extra_lives_purchased: current.extra_lives_purchased + 1,
+  }));
 }
 
 /**
@@ -1015,6 +1039,37 @@ export async function setUserReferrer(userId: string, referralCode: string): Pro
   return true;
 }
 
+async function incrementReferralEarnings(referrerId: string, amount: number): Promise<void> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const db = getDb() as any;
+
+  const { error: rpcError } = await db.rpc('increment_referral_earnings', { 
+    user_id: referrerId, 
+    earning_amount: amount 
+  });
+  if (!rpcError) return;
+
+  // Fallback if RPC doesn't exist - do manual update
+  const { data: user, error: readError } = await db
+    .from('users')
+    .select('referral_earnings')
+    .eq('id', referrerId)
+    .single();
+  const { error: updateError } = readError
+    ? { error: readError }
+    : await db
+        .from('users')
+        .update({ 
+          referral_earnings: (user.referral_earnings || 0) + amount,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', referrerId);
+
+  if (updateError) {
+    console.error('[Referral] Error updating referrer total:', rpcError, updateError);
+  }
+}
+
 /**
  * Record a referral earning and update the referrer's total
  */
@@ -1072,53 +1127,38 @@ export async function recordReferralEarning(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const db = supabase as any;
   
-  // Insert the referral earning
-  const { data, error } = await db
-    .from('referral_earnings')
-    .insert({
-      referrer_id: referrerId,
-      referee_id: refereeId,
-      source_type: sourceType,
-      source_id: sourceId,
-      source_date: sourceDate,
-      applied_tax_rate: taxRate,
-      referee_spend: refereeSpend,
-      commission_rate: commissionRate,
-      amount,
-    })
-    .select()
-    .single();
-  
-  if (error) {
+  // The referee has already paid, so a failure here must not reach the caller
+  try {
+    // Insert the referral earning
+    const { data, error } = await db
+      .from('referral_earnings')
+      .insert({
+        referrer_id: referrerId,
+        referee_id: refereeId,
+        source_type: sourceType,
+        source_id: sourceId,
+        source_date: sourceDate,
+        applied_tax_rate: taxRate,
+        referee_spend: refereeSpend,
+        commission_rate: commissionRate,
+        amount,
+      })
+      .select()
+      .single();
+    
+    if (error) {
+      console.error('[Referral] Error recording earning:', error);
+      return null;
+    }
+    
+    await incrementReferralEarnings(referrerId, amount);
+    
+    console.log(`[Referral] Recorded ${sourceType} commission: $${amount.toFixed(2)} for referrer ${referrerId}`);
+    return data as ReferralEarning;
+  } catch (error) {
     console.error('[Referral] Error recording earning:', error);
     return null;
   }
-  
-  // Update the referrer's total referral earnings
-  await db.rpc('increment_referral_earnings', { 
-    user_id: referrerId, 
-    earning_amount: amount 
-  }).catch(() => {
-    // Fallback if RPC doesn't exist - do manual update
-    db.from('users')
-      .select('referral_earnings')
-      .eq('id', referrerId)
-      .single()
-      .then(({ data: user }: { data: { referral_earnings: number } | null }) => {
-        if (user) {
-          return db
-            .from('users')
-            .update({ 
-              referral_earnings: (user.referral_earnings || 0) + amount,
-              updated_at: new Date().toISOString(),
-            })
-            .eq('id', referrerId);
-        }
-      });
-  });
-  
-  console.log(`[Referral] Recorded ${sourceType} commission: $${amount.toFixed(2)} for referrer ${referrerId}`);
-  return data as ReferralEarning;
 }
 
 /**

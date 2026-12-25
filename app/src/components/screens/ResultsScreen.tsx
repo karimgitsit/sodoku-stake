@@ -6,6 +6,7 @@ import { useEffect, useState } from 'react';
 export function ResultsScreen() {
   const { 
     gameStatus, 
+    puzzleDate,
     currentStreak,
     hasStreakInsurance,
     setScreen,
@@ -15,12 +16,10 @@ export function ResultsScreen() {
   const [timeRemaining, setTimeRemaining] = useState('');
   const [resultsReady, setResultsReady] = useState(false);
 
-  // For demo purposes, we'll simulate results being ready after a short countdown
-  // In production, this would check against midnight UTC
   useEffect(() => {
     const updateTimer = () => {
       const now = new Date();
-      const midnight = new Date(now);
+      const midnight = new Date(puzzleDate ?? now);
       midnight.setUTCHours(24, 0, 0, 0);
       const diff = midnight.getTime() - now.getTime();
       
@@ -39,19 +38,9 @@ export function ResultsScreen() {
     updateTimer();
     const interval = setInterval(updateTimer, 1000);
     return () => clearInterval(interval);
-  }, []);
+  }, [puzzleDate]);
 
   const isWinner = gameStatus === 'won';
-
-  // Mock data for display (only shown when results are ready)
-  const mockResults = {
-    totalPlayers: 847,
-    totalWinners: 392,
-    successRate: 46,
-    prizePool: 677.60,
-    yourPrize: isWinner ? 1.73 : 0,
-    solveTime: '14:32',
-  };
 
   const handleBackToHome = () => {
     resetGame();
@@ -60,8 +49,8 @@ export function ResultsScreen() {
 
   const handleShare = () => {
     const shareText = isWinner 
-      ? `🧩 Sodoku Stake\n\n✅ SOLVED in ${mockResults.solveTime}\n🏆 Won $${mockResults.yourPrize.toFixed(2)}\n\n${mockResults.successRate}% of players failed today!\n\n🔥 ${currentStreak}-day streak\n\nPlay on World App!`
-      : `🧩 Sodoku Stake\n\n❌ Failed today's puzzle\n\n${100 - mockResults.successRate}% of players solved it\n\nCan you beat tomorrow's puzzle?\n\nPlay on World App!`;
+      ? `🧩 Sodoku Stake\n\n✅ SOLVED\n\n🔥 ${currentStreak}-day streak\n\nPlay on World App!`
+      : `🧩 Sodoku Stake\n\n❌ Failed today's puzzle\n\nCan you beat tomorrow's puzzle?\n\nPlay on World App!`;
     
     if (navigator.share) {
       navigator.share({
@@ -180,7 +169,7 @@ export function ResultsScreen() {
         </h1>
         <p className="text-muted">
           {isWinner 
-            ? `Solved in ${mockResults.solveTime}` 
+            ? 'You solved the puzzle'
             : 'The puzzle deadline has passed'}
         </p>
       </div>
@@ -189,9 +178,6 @@ export function ResultsScreen() {
       {isWinner && (
         <div className="bg-gradient-to-br from-success/15 to-success/5 border border-success/30 rounded-2xl p-6 mb-4">
           <p className="text-sm text-success mb-1">Your Winnings</p>
-          <p className="text-4xl font-bold text-success">
-            ${mockResults.yourPrize.toFixed(2)}
-          </p>
           <p className="text-xs text-success/70 mt-2">
             Automatically sent to your wallet
           </p>
@@ -202,38 +188,11 @@ export function ResultsScreen() {
       {!isWinner && hasStreakInsurance && (
         <div className="bg-gradient-to-br from-primary/15 to-primary/5 border border-primary/30 rounded-2xl p-6 mb-4">
           <p className="text-sm text-primary mb-1">🛡️ Streak Insurance Applied</p>
-          <p className="text-2xl font-bold text-primary">
-            $0.50 Refunded
-          </p>
           <p className="text-xs text-primary/70 mt-2">
             Your 7+ day streak saved you 50%!
           </p>
         </div>
       )}
-
-      {/* Stats Card */}
-      <div className="bg-card border border-border rounded-2xl p-4 mb-4">
-        <h3 className="text-sm text-muted mb-3">Today&apos;s Results</h3>
-        
-        <div className="grid grid-cols-2 gap-4">
-          <div>
-            <p className="text-2xl font-bold">{mockResults.totalPlayers}</p>
-            <p className="text-xs text-muted">Total Players</p>
-          </div>
-          <div>
-            <p className="text-2xl font-bold">{mockResults.totalWinners}</p>
-            <p className="text-xs text-muted">Winners</p>
-          </div>
-          <div>
-            <p className="text-2xl font-bold text-accent">{mockResults.successRate}%</p>
-            <p className="text-xs text-muted">Failed</p>
-          </div>
-          <div>
-            <p className="text-2xl font-bold text-primary">${mockResults.prizePool.toFixed(2)}</p>
-            <p className="text-xs text-muted">Prize Pool</p>
-          </div>
-        </div>
-      </div>
 
       {/* Streak Update */}
       <div className="bg-card border border-border rounded-2xl p-4 mb-4">
