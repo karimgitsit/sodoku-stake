@@ -39,6 +39,13 @@ const USDC_ABI = [
   'function transfer(address to, uint256 amount) returns (bool)',
   'function balanceOf(address account) view returns (uint256)',
 ];
+const TRANSFER_TOPIC = ethers.id('Transfer(address,address,uint256)');
+
+const RPC_TIMEOUT_MS = 15_000;
+const SETTLE_TIMEOUT_MS = 60_000;
+const RECEIPT_POLL_MS = 1_000;
+// Leaves room to wait for the receipt and write the result before the function is killed.
+const LAST_BROADCAST_MS = maxDuration * 1000 - SETTLE_TIMEOUT_MS - 15_000;
 
 // Notification API
 const NOTIFICATION_API_URL = 'https://developer.worldcoin.org/api/v2/minikit/send-notification';
@@ -51,6 +58,8 @@ interface EntryWithUser {
   id: string;
   status: 'in_progress' | 'won' | 'lost';
   user_id: string;
+  prize_amount: number | null;
+  refund_amount: number | null;
   prize_transaction_hash: string | null;
   streak_insurance_applied: boolean;
   users: {
@@ -60,6 +69,11 @@ interface EntryWithUser {
     has_streak_insurance: boolean;
     referred_by: string | null;
   };
+}
+
+interface Settlement {
+  outcome: 'confirmed' | 'reverted' | 'rejected' | 'unknown';
+  receipt?: ethers.TransactionReceipt;
 }
 
 interface DistributionResult {
@@ -104,7 +118,7 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, operation: strin
 }
 
 /**
- * Retry helper for blockchain transactions
+ * Retry helper for reads and idempotent writes. Never wrap sending a transfer in it.
  * Retries up to 3 times with exponential backoff
  */
 async function withRetry<T>(
@@ -130,6 +144,54 @@ async function withRetry<T>(
   }
   
   throw lastError;
+}
+
+/** Broadcasts rawTx (if given) and waits for the receipt: a broadcast error alone never proves the transfer failed. */
+async function settleTransaction(
+  provider: ethers.JsonRpcProvider,
+  hash: string,
+  rawTx?: string
+): Promise<Settlement> {
+  const deadline = Date.now() + SETTLE_TIMEOUT_MS;
+  const rpcTimeout = () => Math.max(1_000, Math.min(RPC_TIMEOUT_MS, deadline - Date.now()));
+  let needsBroadcast = rawTx !== undefined;
+  let mayBeKnown = !needsBroadcast;
+
+  while (Date.now() < deadline) {
+    if (rawTx && needsBroadcast) {
+      try {
+        await withTimeout(provider.broadcastTransaction(rawTx), rpcTimeout(), 'broadcast');
+        needsBroadcast = false;
+      } catch (err) {
+        if (!mayBeKnown && ethers.isError(err, 'INSUFFICIENT_FUNDS')) {
+          return { outcome: 'rejected' };
+        }
+        console.log(`[Distribute] Broadcast of ${hash} not acknowledged: ${err instanceof Error ? err.message : err}`);
+      }
+      mayBeKnown = true;
+    }
+
+    try {
+      const receipt = await withTimeout(provider.getTransactionReceipt(hash), rpcTimeout(), 'receipt');
+      if (receipt) {
+        return { outcome: receipt.status === 1 ? 'confirmed' : 'reverted', receipt };
+      }
+    } catch (err) {
+      console.log(`[Distribute] Receipt lookup for ${hash} failed: ${err instanceof Error ? err.message : err}`);
+    }
+
+    await new Promise(resolve => setTimeout(resolve, RECEIPT_POLL_MS));
+  }
+
+  return { outcome: 'unknown' };
+}
+
+/** Exact USDC moved by a transaction; the DB columns only keep cents. */
+function transferredUSDC(receipt: ethers.TransactionReceipt | null | undefined): number | null {
+  const log = receipt?.logs.find(
+    l => l.address.toLowerCase() === USDC_ADDRESS.toLowerCase() && l.topics[0] === TRANSFER_TOPIC
+  );
+  return log ? Number(ethers.formatUnits(log.data, 6)) : null;
 }
 
 async function sendPrizeNotification(
@@ -169,6 +231,7 @@ async function sendPrizeNotification(
 // =============================================================================
 
 async function distributePrizes(puzzleDate: string): Promise<DistributionResult> {
+  const startedAt = Date.now();
   console.log(`[Distribute] Starting distribution for ${puzzleDate}`);
   
   // Validate configuration
@@ -186,7 +249,7 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   // Get all entries for the date
   const { data: entries, error } = await supabase
     .from('game_entries')
-    .select('id, status, user_id, prize_transaction_hash, streak_insurance_applied, users!inner(username, wallet_address, current_streak, has_streak_insurance, referred_by)')
+    .select('id, status, user_id, prize_amount, refund_amount, prize_transaction_hash, streak_insurance_applied, users!inner(username, wallet_address, current_streak, has_streak_insurance, referred_by)')
     .eq('puzzle_date', puzzleDate);
   
   if (error) {
@@ -205,10 +268,174 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   const typedEntries = entries as unknown as EntryWithUser[];
   
   // Connect to blockchain first to get actual balance
-  const provider = new ethers.JsonRpcProvider(RPC_URL);
+  // Unbatched, so a hung broadcast can't also block the receipt lookups that settle it.
+  const provider = new ethers.JsonRpcProvider(RPC_URL, undefined, { batchMaxCount: 1, staticNetwork: true });
   const wallet = new ethers.Wallet(PAYOUT_WALLET_KEY, provider);
   const usdc = new ethers.Contract(USDC_ADDRESS, USDC_ABI, wallet);
-  
+
+  let successfulPayouts = 0;
+  let failedPayouts = 0;
+  let insurancePayouts = 0;
+
+  // Once set, nothing more is sent in this run.
+  let halted = false;
+  let nextNonce = 0;
+
+  // The hash is saved before broadcast, so a hash alone means "maybe paid"; refund_amount then holds the intended amount.
+  const isClaimed = (e: EntryWithUser) =>
+    !!e.prize_transaction_hash && e.prize_amount === null && !e.streak_insurance_applied;
+
+  const claimEntry = async (entry: EntryWithUser, hash: string, amount: bigint) => {
+    const { data, error: claimError } = await supabase
+      .from('game_entries')
+      .update({ prize_transaction_hash: hash, refund_amount: Number(ethers.formatUnits(amount, 6)) })
+      .eq('id', entry.id)
+      .is('prize_transaction_hash', null)
+      .select('id');
+
+    if (claimError || data?.length !== 1) {
+      halted = true;
+      throw new Error(claimError ? `claim not saved: ${claimError.message}` : 'already claimed by another run');
+    }
+  };
+
+  // Only for a transfer that is certain not to have moved money.
+  const releaseClaim = (entry: EntryWithUser, hash: string) => withRetry(async () => {
+    const { error: releaseError } = await supabase
+      .from('game_entries')
+      .update({ prize_transaction_hash: null, refund_amount: null })
+      .eq('id', entry.id)
+      .eq('prize_transaction_hash', hash);
+    if (releaseError) throw new Error(`claim not released: ${releaseError.message}`);
+  });
+
+  // Resolves only once the transfer is confirmed.
+  const sendTransfer = async (to: string, amount: bigint, entry?: EntryWithUser): Promise<string> => {
+    const data = usdc.interface.encodeFunctionData('transfer', [to, amount]);
+    const { nonce, rawTx } = await withRetry(() => withTimeout((async () => {
+      const nonce = Math.max(await provider.getTransactionCount(wallet.address, 'pending'), nextNonce);
+      // Explicit gas limit to avoid estimation hanging
+      const tx = await wallet.populateTransaction({ to: USDC_ADDRESS, data, nonce, gasLimit: 100000 });
+      return { nonce, rawTx: await wallet.signTransaction(tx) };
+    })(), RPC_TIMEOUT_MS, 'signing'));
+    const hash = ethers.keccak256(rawTx);
+
+    if (Date.now() - startedAt > LAST_BROADCAST_MS) {
+      halted = true;
+      throw new Error('not enough time left in this run');
+    }
+
+    if (entry) await claimEntry(entry, hash, amount);
+
+    console.log(`[Distribute] Broadcasting ${hash} (nonce ${nonce}, ${ethers.formatUnits(amount, 6)} USDC)`);
+    const { outcome } = await settleTransaction(provider, hash, rawTx);
+
+    if (outcome === 'confirmed' || outcome === 'reverted') {
+      nextNonce = nonce + 1;
+    } else {
+      halted = true;
+    }
+    if (entry && (outcome === 'reverted' || outcome === 'rejected')) await releaseClaim(entry, hash);
+    if (outcome !== 'confirmed') throw new Error(`transfer ${hash} (nonce ${nonce}) ${outcome}`);
+    return hash;
+  };
+
+  const recordWinnerPaid = async (winner: EntryWithUser, hash: string, amountUSDC: number) => {
+    const finalised = await withRetry(async () => {
+      const { data, error: updateError } = await supabase
+        .from('game_entries')
+        .update({ prize_amount: amountUSDC, refund_amount: null })
+        .eq('id', winner.id)
+        .eq('prize_transaction_hash', hash)
+        .is('prize_amount', null)
+        .select('id');
+      if (updateError) throw new Error(`paid in ${hash} but not recorded: ${updateError.message}`);
+      return data.length === 1;
+    });
+    // An overlapping run recorded it, and does the rest too.
+    if (!finalised) return;
+
+    // Update user's total earnings
+    try {
+      const currentEarnings = await withRetry(async () => {
+        const { data, error: readError } = await supabase
+          .from('users')
+          .select('total_earnings')
+          .eq('id', winner.user_id)
+          .single();
+        if (readError) throw new Error(readError.message);
+        return data.total_earnings || 0;
+      });
+      await withRetry(async () => {
+        const { error: updateError } = await supabase
+          .from('users')
+          .update({ total_earnings: currentEarnings + amountUSDC })
+          .eq('id', winner.user_id);
+        if (updateError) throw new Error(updateError.message);
+      });
+    } catch (err) {
+      console.error(`[Distribute] ⚠️ total_earnings not updated for user ${winner.user_id} (run scripts/backfill-stats.ts):`, err);
+    }
+
+    // Send notification
+    if (winner.users.wallet_address) {
+      await sendPrizeNotification(winner.users.wallet_address, winner.users.username || 'Player', amountUSDC);
+    }
+  };
+
+  const recordInsurancePaid = async (loser: EntryWithUser, hash: string, amountUSDC: number) => {
+    // Consumed before the entry is marked paid, so a re-run can finish a crash in between.
+    await withRetry(async () => {
+      const { error: consumeError } = await supabase
+        .from('users')
+        .update({ has_streak_insurance: false, insurance_streak: 0 })
+        .eq('id', loser.user_id);
+      if (consumeError) throw new Error(`paid in ${hash} but insurance not consumed: ${consumeError.message}`);
+    });
+    await withRetry(async () => {
+      const { error: updateError } = await supabase
+        .from('game_entries')
+        .update({ streak_insurance_applied: true, refund_amount: amountUSDC })
+        .eq('id', loser.id)
+        .eq('prize_transaction_hash', hash);
+      if (updateError) throw new Error(`paid in ${hash} but not recorded: ${updateError.message}`);
+    });
+  };
+
+  // Resolve transfers an earlier run claimed but didn't record.
+  await Promise.all(typedEntries.filter(isClaimed).map(async entry => {
+    const hash = entry.prize_transaction_hash!;
+    try {
+      const { outcome, receipt } = await settleTransaction(provider, hash);
+
+      if (outcome === 'confirmed') {
+        const amountUSDC = transferredUSDC(receipt) ?? entry.refund_amount ?? 0;
+        if (entry.status === 'won') {
+          entry.prize_amount = amountUSDC;
+          await recordWinnerPaid(entry, hash, amountUSDC);
+          successfulPayouts++;
+        } else {
+          entry.streak_insurance_applied = true;
+          await recordInsurancePaid(entry, hash, amountUSDC);
+          insurancePayouts++;
+        }
+      } else if (outcome === 'reverted') {
+        await releaseClaim(entry, hash);
+        entry.prize_transaction_hash = null;
+      } else {
+        // Still in the mempool: new transfers would queue behind it.
+        const inMempool = await withTimeout(provider.getTransaction(hash), RPC_TIMEOUT_MS, 'lookup')
+          .then(tx => tx !== null, () => true);
+        if (inMempool) halted = true;
+        failedPayouts++;
+        console.error(`[Distribute] 🔎 MANUAL REVIEW: entry ${entry.id} was claimed for $${entry.refund_amount} in ${hash}, which is ${inMempool ? 'unconfirmed' : 'not on chain'}. Not paying again; clear prize_transaction_hash only once that hash can no longer be mined.`);
+      }
+    } catch (err) {
+      failedPayouts++;
+      console.error(`[Distribute] ❌ Could not resolve ${hash} for entry ${entry.id}:`, err);
+    }
+  }));
+
   // Get actual USDC balance in prize pool wallet
   const balance = await withRetry(() => usdc.balanceOf(wallet.address));
   const balanceUSDC = Number(ethers.formatUnits(balance, 6));
@@ -222,15 +449,19 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   const nonWinners = typedEntries.filter(e => e.status !== 'won');
   const winnerCount = wonEntries.length;
   const winnersToPay = wonEntries.filter(e => !e.prize_transaction_hash);
-  const alreadyPaidWinners = winnerCount - winnersToPay.length;
+  const unresolvedWinners = wonEntries.filter(isClaimed);
+  const paidWinners = wonEntries.filter(e => e.prize_transaction_hash && !isClaimed(e));
+  const alreadyPaidWinners = paidWinners.length;
 
   // Streak insurance - calculate obligation first (reserved from balance).
   // Skip recipients already paid on a prior run.
   const insuranceRecipients = nonWinners.filter(
-    e => e.users.has_streak_insurance === true && !e.streak_insurance_applied
+    e => e.users.has_streak_insurance === true && !e.streak_insurance_applied && !e.prize_transaction_hash
   );
   const insurancePerPerson = ENTRY_FEE * 0.50;
-  const totalInsuranceNeeded = insuranceRecipients.length * insurancePerPerson;
+  // Unresolved claims may still leave the wallet, so they stay reserved.
+  const insuranceOwedCount = insuranceRecipients.length + nonWinners.filter(isClaimed).length;
+  const totalInsuranceNeeded = insuranceOwedCount * insurancePerPerson;
   
   // Reserve insurance from balance first, then calculate prizes from remainder
   // If balance can't cover full insurance, reduce proportionally
@@ -240,8 +471,8 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   if (balanceUSDC < totalInsuranceNeeded) {
     // Not enough for full insurance - pay what we can proportionally
     insuranceReserve = balanceUSDC;
-    actualInsurancePayout = insuranceRecipients.length > 0 
-      ? balanceUSDC / insuranceRecipients.length 
+    actualInsurancePayout = insuranceOwedCount > 0 
+      ? balanceUSDC / insuranceOwedCount 
       : 0;
     console.log(`[Distribute] ⚠️ Insufficient balance for full insurance. Reduced to $${actualInsurancePayout.toFixed(2)} per person`);
   }
@@ -264,22 +495,29 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   // Calculate prize distribution from available balance (after insurance)
   const platformFee = availableForWinners * platformFeePercent;
   const prizePool = availableForWinners - platformFee;
-  const payoutPerWinner = winnerCount > 0 ? prizePool / winnerCount : 0;
+  let payoutPerWinner = winnerCount > 0 ? prizePool / winnerCount : 0;
+
+  // Winners left over from an earlier run get what the others got, not a share of what's left.
+  let coversPrizes = true;
+  if (paidWinners.length > 0) {
+    const reference = paidWinners.reduce((a, b) => ((b.prize_amount ?? 0) > (a.prize_amount ?? 0) ? b : a));
+    const receipt = await withRetry(() => withTimeout(
+      provider.getTransactionReceipt(reference.prize_transaction_hash!), RPC_TIMEOUT_MS, 'receipt'
+    ));
+    payoutPerWinner = transferredUSDC(receipt) ?? reference.prize_amount ?? 0;
+    const owed = ethers.parseUnits(payoutPerWinner.toFixed(6), 6) * BigInt(winnersToPay.length + unresolvedWinners.length);
+    coversPrizes = owed <= balance - ethers.parseUnits(insuranceReserve.toFixed(6), 6);
+  }
   
   console.log(`[Distribute] Players: ${totalPlayers}, Winners: ${winnerCount} (${alreadyPaidWinners} already paid), Tax: ${platformFeePercent * 100}%`);
   console.log(`[Distribute] Balance: $${balanceUSDC.toFixed(2)}, Insurance reserve: $${insuranceReserve.toFixed(2)}, Available for winners: $${availableForWinners.toFixed(2)}`);
   console.log(`[Distribute] Prize per winner: $${payoutPerWinner.toFixed(2)}, Insurance per person: $${actualInsurancePayout.toFixed(2)}`)
 
-  // Distribute prizes
-  let successfulPayouts = 0;
-  let failedPayouts = 0;
-  let insurancePayouts = 0;
-
   // Refuse to send dust — if the wallet was already swept on a prior run, the
   // math collapses to ~0 and we'd fire useless or reverting transfers.
-  const canPayWinners = payoutPerWinner >= 0.01;
+  const canPayWinners = payoutPerWinner >= 0.01 && coversPrizes;
   if (!canPayWinners && winnersToPay.length > 0) {
-    console.error(`[Distribute] ❌ payoutPerWinner=$${payoutPerWinner.toFixed(6)} below dust threshold; ${winnersToPay.length} winner(s) need manual recovery`);
+    console.error(`[Distribute] ❌ payoutPerWinner=$${payoutPerWinner.toFixed(6)} ${coversPrizes ? 'below dust threshold' : 'not covered by the balance'}; ${winnersToPay.length} winner(s) need manual recovery`);
     failedPayouts += winnersToPay.length;
   }
 
@@ -293,61 +531,17 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
       continue;
     }
     
+    if (halted) {
+      failedPayouts++;
+      continue;
+    }
+    
     console.log(`[Distribute] Processing winner ${winner.id.substring(0, 8)}... -> ${walletAddr.substring(0, 10)}...`);
     
     try {
       const amount = ethers.parseUnits(payoutPerWinner.toFixed(6), 6);
-      console.log(`[Distribute] Amount: ${amount.toString()} (${payoutPerWinner.toFixed(6)} USDC)`);
-      
-      // Send transaction with timeout (60 seconds per attempt)
-      const tx = await withRetry(async () => {
-        console.log(`[Distribute] Sending transfer transaction...`);
-        
-        // Send with explicit gas limit to avoid estimation hanging
-        const transaction = await withTimeout(
-          usdc.transfer(walletAddr, amount, { gasLimit: 100000 }),
-          30000,
-          'transfer'
-        );
-        
-        console.log(`[Distribute] Transaction sent: ${transaction.hash}`);
-        console.log(`[Distribute] Waiting for confirmation...`);
-        
-        await withTimeout(
-          transaction.wait(1), // Wait for 1 confirmation
-          60000,
-          'confirmation'
-        );
-        
-        console.log(`[Distribute] Transaction confirmed!`);
-        return transaction;
-      });
-      
-      // Update game entry
-      await supabase
-        .from('game_entries')
-        .update({ prize_amount: payoutPerWinner, prize_transaction_hash: tx.hash })
-        .eq('id', winner.id);
-      
-      // Update user's total earnings
-      const { data: userData } = await supabase
-        .from('users')
-        .select('total_earnings')
-        .eq('id', winner.user_id)
-        .single();
-      
-      const currentEarnings = userData?.total_earnings || 0;
-      await supabase
-        .from('users')
-        .update({ total_earnings: currentEarnings + payoutPerWinner })
-        .eq('id', winner.user_id);
-      
-      // Send notification
-      await sendPrizeNotification(
-        walletAddr,
-        winner.users.username || 'Player',
-        payoutPerWinner
-      );
+      const hash = await sendTransfer(walletAddr, amount, winner);
+      await recordWinnerPaid(winner, hash, payoutPerWinner);
       
       successfulPayouts++;
       console.log(`[Distribute] ✅ Paid $${payoutPerWinner.toFixed(2)} to ${walletAddr.substring(0, 10)}...`);
@@ -362,7 +556,7 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   for (const loser of insuranceRecipients) {
     const walletAddr = loser.users.wallet_address;
     
-    if (!walletAddr) {
+    if (!walletAddr || halted) {
       failedPayouts++;
       continue;
     }
@@ -371,30 +565,8 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
     
     try {
       const amount = ethers.parseUnits(actualInsurancePayout.toFixed(6), 6);
-      
-      // Use retry for blockchain transactions with timeout
-      const tx = await withRetry(async () => {
-        const transaction = await withTimeout(
-          usdc.transfer(walletAddr, amount, { gasLimit: 100000 }),
-          30000,
-          'insurance transfer'
-        );
-        console.log(`[Distribute] Insurance tx sent: ${transaction.hash}`);
-        await withTimeout(transaction.wait(1), 60000, 'insurance confirmation');
-        return transaction;
-      });
-      
-      // Update database
-      await supabase
-        .from('game_entries')
-        .update({ streak_insurance_applied: true, refund_amount: actualInsurancePayout, prize_transaction_hash: tx.hash })
-        .eq('id', loser.id);
-      
-      // Consume insurance and reset insurance_streak counter
-      await supabase
-        .from('users')
-        .update({ has_streak_insurance: false, insurance_streak: 0 })
-        .eq('id', loser.user_id);
+      const hash = await sendTransfer(walletAddr, amount, loser);
+      await recordInsurancePaid(loser, hash, actualInsurancePayout);
       
       insurancePayouts++;
       console.log(`[Distribute] ✅ Paid insurance $${actualInsurancePayout.toFixed(2)} to ${walletAddr.substring(0, 10)}...`);
@@ -418,16 +590,7 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   } else if (remainingUSDC > 0.01) {
     try {
       console.log(`[Distribute] Sweeping to developer wallet: ${DEVELOPER_WALLET?.substring(0, 10)}...`);
-      await withRetry(async () => {
-        const tx = await withTimeout(
-          usdc.transfer(DEVELOPER_WALLET, remainingBalance, { gasLimit: 100000 }),
-          30000,
-          'sweep transfer'
-        );
-        console.log(`[Distribute] Sweep tx sent: ${tx.hash}`);
-        await withTimeout(tx.wait(1), 60000, 'sweep confirmation');
-        return tx;
-      });
+      await sendTransfer(DEVELOPER_WALLET, remainingBalance);
       console.log(`[Distribute] ✅ Swept $${remainingUSDC.toFixed(2)} to developer wallet`);
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
