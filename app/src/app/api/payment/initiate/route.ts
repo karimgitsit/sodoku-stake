@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Tokens, tokenToDecimals } from '@worldcoin/minikit-js';
-import { getOrCreateUser, getUserEntry, createPaymentReference } from '@/lib/db';
+import { Tokens, tokenToDecimals } from '@worldcoin/minikit-js/commands';
+import { getSessionUser, notSignedInResponse } from '@/lib/auth';
+import { getUserEntry, createPaymentReference } from '@/lib/db';
+import { getTodayDate } from '@/lib/supabase';
 
 /**
  * POST /api/payment/initiate
@@ -17,11 +19,11 @@ import { getOrCreateUser, getUserEntry, createPaymentReference } from '@/lib/db'
  * double charges.
  *
  * Body:
- * - userId: User's World ID nullifier hash
  * - type: 'entry' | 'reveal' | 'extra_life'
- * - puzzleDate: The date of the puzzle
+ * - puzzleDate: The date of the puzzle (must be today, UTC)
  * - cellPosition?: { row: number, col: number } (reveal only)
  * - gameEntryId?: string (extra_life only)
+ * - username?: string (shown on the leaderboard)
  */
 
 // Entry fee: $1.00 USDC
@@ -41,12 +43,11 @@ const EXTRA_LIFE_FEE_DISPLAY = '0.25';
 
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { userId, type, puzzleDate, cellPosition, gameEntryId, username, walletAddress } = body;
+    const user = await getSessionUser(request);
+    if (!user) return notSignedInResponse();
 
-    if (!userId) {
-      return NextResponse.json({ error: 'Missing userId' }, { status: 400 });
-    }
+    const body = await request.json();
+    const { type, puzzleDate, cellPosition, gameEntryId, username } = body;
 
     if (!type || !['entry', 'reveal', 'extra_life'].includes(type)) {
       return NextResponse.json(
@@ -57,6 +58,13 @@ export async function POST(request: NextRequest) {
 
     if (!puzzleDate) {
       return NextResponse.json({ error: 'Missing puzzleDate' }, { status: 400 });
+    }
+
+    if (puzzleDate !== getTodayDate()) {
+      return NextResponse.json(
+        { error: 'This puzzle has ended. Go to the home screen for the new one.' },
+        { status: 400 }
+      );
     }
 
     if (type === 'reveal' && (!cellPosition || cellPosition.row === undefined || cellPosition.col === undefined)) {
@@ -73,31 +81,31 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // For entry payments, reject up-front if the user already has an entry for
-    // the day so they don't accidentally pay twice.
-    if (type === 'entry') {
-      try {
-        const user = await getOrCreateUser(userId);
-        const existingEntry = await getUserEntry(user.id, puzzleDate);
+    // Check the entry up-front so nobody pays twice, or pays for a game that isn't theirs.
+    try {
+      const entry = await getUserEntry(user.id, puzzleDate);
 
-        if (existingEntry) {
-          console.log(`[Payment] User ${userId.substring(0, 16)}... already has entry for ${puzzleDate}`);
-          return NextResponse.json(
-            {
-              error: 'You already have an active game for today. Go to the puzzle screen to continue playing.',
-              hasExistingEntry: true,
-            },
-            { status: 400 }
-          );
-        }
-      } catch (error) {
-        // If we can't verify, fail closed - better than risking a double charge.
-        console.error('[Payment] Error checking existing entry - failing payment for safety:', error);
+      if (type === 'entry' && entry) {
+        console.log(`[Payment] User ${user.id.substring(0, 16)}... already has entry for ${puzzleDate}`);
         return NextResponse.json(
-          { error: 'Unable to verify game status. Please try again.' },
-          { status: 503 }
+          {
+            error: 'You already have an active game for today. Go to the puzzle screen to continue playing.',
+            hasExistingEntry: true,
+          },
+          { status: 400 }
         );
       }
+
+      if ((type === 'reveal' && !entry) || (type === 'extra_life' && entry?.id !== gameEntryId)) {
+        return NextResponse.json({ error: 'No active game found for today.' }, { status: 400 });
+      }
+    } catch (error) {
+      // If we can't verify, fail closed - better than risking a double charge.
+      console.error('[Payment] Error checking existing entry - failing payment for safety:', error);
+      return NextResponse.json(
+        { error: 'Unable to verify game status. Please try again.' },
+        { status: 503 }
+      );
     }
 
     // Unique reference ID (UUID without dashes, per Worldcoin docs).
@@ -125,20 +133,20 @@ export async function POST(request: NextRequest) {
 
     await createPaymentReference({
       reference,
-      user_id: userId,
+      user_id: user.world_id_hash,
       type,
       puzzle_date: puzzleDate,
       cell_row: type === 'reveal' ? cellPosition.row : null,
       cell_col: type === 'reveal' ? cellPosition.col : null,
       game_entry_id: type === 'extra_life' ? gameEntryId : null,
-      username: username ?? null,
-      wallet_address: walletAddress ?? null,
+      username: user.username ?? username ?? null,
+      wallet_address: user.wallet_address,
       amount: parseFloat(amount),
       token_amount: tokenAmount,
       status: 'pending',
     });
 
-    console.log(`[Payment] Initiated ${type} payment: reference=${reference}, userId=${userId.substring(0, 16)}...`);
+    console.log(`[Payment] Initiated ${type} payment: reference=${reference}, userId=${user.id.substring(0, 16)}...`);
 
     return NextResponse.json({
       success: true,

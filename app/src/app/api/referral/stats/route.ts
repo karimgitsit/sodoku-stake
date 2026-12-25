@@ -1,9 +1,9 @@
 /**
  * Referral Stats API
  * 
- * GET /api/referral/stats?userId=XXXXX
+ * GET /api/referral/stats
  * 
- * Returns referral statistics for a user including:
+ * Returns referral statistics for the signed-in user including:
  * - Total referrals
  * - Total earnings from referrals
  * - Unpaid earnings
@@ -11,34 +11,16 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { 
-  getReferralStats,
-  getUserById,
-} from '@/lib/db';
+import { getSessionUser, notSignedInResponse } from '@/lib/auth';
+import { getReferralStats } from '@/lib/db';
 
 export async function GET(request: NextRequest) {
   try {
-    const { searchParams } = new URL(request.url);
-    const userId = searchParams.get('userId');
-
-    if (!userId) {
-      return NextResponse.json(
-        { error: 'User ID is required' },
-        { status: 400 }
-      );
-    }
-
-    // Verify user exists
-    const user = await getUserById(userId);
-    if (!user) {
-      return NextResponse.json(
-        { error: 'User not found' },
-        { status: 404 }
-      );
-    }
+    const user = await getSessionUser(request);
+    if (!user) return notSignedInResponse();
 
     // Get referral stats
-    const stats = await getReferralStats(userId);
+    const stats = await getReferralStats(user.id);
 
     return NextResponse.json({
       referralCode: user.referral_code,

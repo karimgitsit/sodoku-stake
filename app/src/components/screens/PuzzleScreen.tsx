@@ -116,6 +116,7 @@ export function PuzzleScreen() {
       }
       
       setLastMistakeMessage(null);
+      setSubmitError(null);
     } catch (error) {
       console.error('[ExtraLife] Error:', error);
       setPurchaseError(error instanceof Error ? error.message : 'Failed to purchase extra life');
@@ -126,20 +127,20 @@ export function PuzzleScreen() {
 
   // Clear mistake message after some time
   useEffect(() => {
-    if (lastMistakeMessage && !gameLocked) {
+    if (lastMistakeMessage && !gameLocked && gameStatus !== 'not_started') {
       const timer = setTimeout(() => {
         setLastMistakeMessage(null);
       }, 5000);
       return () => clearTimeout(timer);
     }
-  }, [lastMistakeMessage, gameLocked, setLastMistakeMessage]);
+  }, [lastMistakeMessage, gameLocked, gameStatus, setLastMistakeMessage]);
 
 
   if (gameStatus === 'not_started') {
     return (
       <div className="flex flex-col items-center justify-center h-full p-4">
         <p className="text-muted text-center">
-          No active puzzle. Go to Home to start playing!
+          {lastMistakeMessage || 'No active puzzle. Go to Home to start playing!'}
         </p>
         <button
           onClick={() => setScreen('home')}
@@ -169,10 +170,11 @@ export function PuzzleScreen() {
         <div>
           <h2 className="font-bold text-lg">Daily Puzzle</h2>
           <p className="text-xs text-muted">
-            {new Date().toLocaleDateString('en-US', { 
+            {puzzleDate && new Date(puzzleDate).toLocaleDateString('en-US', { 
               month: 'short', 
               day: 'numeric',
-              year: 'numeric'
+              year: 'numeric',
+              timeZone: 'UTC'
             })}
           </p>
         </div>

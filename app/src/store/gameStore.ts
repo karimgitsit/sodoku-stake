@@ -75,8 +75,78 @@ function clearGameStorage(): void {
 }
 
 // =============================================================================
+// SERVER REQUESTS
+// =============================================================================
+
+const REQUEST_TIMEOUT_MS = 15_000;
+
+const CHECK_FAILED_MESSAGE = "Couldn't check that number. Please try again.";
+const PUZZLE_ENDED_MESSAGE = "This day's puzzle has ended. Go to Home for today's puzzle.";
+const SIGNED_OUT_MESSAGE = 'You have been signed out. Go to Home to sign in and continue your game.';
+const GAME_LOCKED_MESSAGE = 'Game is locked. Purchase an extra life to continue.';
+
+interface ServerReply {
+  correct?: boolean;
+  code?: string;
+  error?: string;
+  message?: string;
+  mistakesCount?: number;
+  maxMistakes?: number;
+  gameLocked?: boolean;
+}
+
+async function postJson(url: string, body: unknown): Promise<{ ok: boolean; data: ServerReply }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    return { ok: response.ok, data: await response.json() };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Returns the message to show, or null if the error doesn't affect the whole game.
+function applyRefusal(data: ServerReply): string | null {
+  const { resetGame, saveProgress, mistakesCount, maxMistakes, setMistakesState } = useGameStore.getState();
+
+  switch (data.code) {
+    case 'puzzle_expired':
+      resetGame();
+      useGameStore.setState({ lastMistakeMessage: PUZZLE_ENDED_MESSAGE });
+      return PUZZLE_ENDED_MESSAGE;
+    case 'not_signed_in':
+      // Saved progress stays in localStorage, so Home can restore this game after sign-in.
+      useGameStore.setState({ gameStatus: 'not_started', lastMistakeMessage: SIGNED_OUT_MESSAGE });
+      return SIGNED_OUT_MESSAGE;
+    case 'game_locked':
+      setMistakesState({
+        mistakesCount: data.mistakesCount ?? mistakesCount,
+        maxMistakes: data.maxMistakes ?? maxMistakes,
+        gameLocked: true,
+      });
+      saveProgress();
+      return GAME_LOCKED_MESSAGE;
+    default:
+      return null;
+  }
+}
+
+// =============================================================================
 // TYPES
 // =============================================================================
+
+interface Move {
+  id: number;
+  row: number;
+  col: number;
+  previous: Cell;
+}
 
 interface GameState {
   // Navigation
@@ -141,8 +211,8 @@ interface GameState {
   unlockGame: () => void;
 
   // History for undo
-  history: SudokuGrid[];
-  pushHistory: () => void;
+  history: Move[];
+  pushHistory: (row: number, col: number) => number;
 
   // User info
   username: string | null;
@@ -201,6 +271,43 @@ const cloneGrid = (grid: SudokuGrid): SudokuGrid => {
       notes: new Set(cell.notes),
     }))
   );
+};
+
+const findErrorCells = (grid: SudokuGrid): Set<string> => {
+  const errorCells = new Set<string>();
+  grid.forEach((row, rowIndex) =>
+    row.forEach((cell, colIndex) => {
+      if (cell.hasError) errorCells.add(`${rowIndex},${colIndex}`);
+    })
+  );
+  return errorCells;
+};
+
+let nextMoveId = 1;
+
+// Changes the cell a move produced: it is on the board, in the next move on that cell, or gone if it was undone.
+const amendMove = (
+  puzzle: SudokuGrid,
+  history: Move[],
+  moveId: number,
+  amend: (cell: Cell, move: Move) => Cell
+): { puzzle: SudokuGrid; history: Move[] } => {
+  const index = history.findIndex(move => move.id === moveId);
+  if (index === -1) return { puzzle, history };
+
+  const amended = history[index];
+  const { row, col } = amended;
+  const later = history.findIndex((move, i) => i > index && move.row === row && move.col === col);
+
+  if (later === -1) {
+    const newPuzzle = cloneGrid(puzzle);
+    newPuzzle[row][col] = amend(newPuzzle[row][col], amended);
+    return { puzzle: newPuzzle, history };
+  }
+  return {
+    puzzle,
+    history: history.map((move, i) => (i === later ? { ...move, previous: amend(move.previous, amended) } : move)),
+  };
 };
 
 export const useGameStore = create<GameState>((set, get) => ({
@@ -310,13 +417,13 @@ export const useGameStore = create<GameState>((set, get) => ({
     // Try to load saved progress from localStorage
     const savedState = loadGameFromStorage();
     
-    let cellGrid = numberGridToCellGrid(puzzle);
+    const cellGrid = numberGridToCellGrid(puzzle);
     let errorCellsSet = new Set<string>();
-    let gameStatus: GameStatus = status === 'won' ? 'won' : status === 'lost' ? 'lost' : gameLocked ? 'locked' : 'playing';
+    const gameStatus: GameStatus = status === 'won' ? 'won' : status === 'lost' ? 'lost' : gameLocked ? 'locked' : 'playing';
     let startTime = Date.now();
     
     // If we have saved progress for the same game, restore it
-    if (savedState && savedState.puzzleDate === date && savedState.puzzleUserId === userId) {
+    if (savedState && savedState.gameEntryId === entryId) {
       console.log('[GameStore] Restoring saved progress from localStorage');
       
       // Apply saved progress to the puzzle grid
@@ -416,8 +523,8 @@ export const useGameStore = create<GameState>((set, get) => ({
 
   // Submit solution to server for validation
   submitSolution: async () => {
-    const { puzzle, puzzleUserId, startTime } = get();
-    if (!puzzle || !puzzleUserId) {
+    const { puzzle, puzzleDate, gameEntryId, startTime } = get();
+    if (!puzzle) {
       return { correct: false, message: 'No active puzzle' };
     }
 
@@ -432,27 +539,26 @@ export const useGameStore = create<GameState>((set, get) => ({
       : undefined;
 
     try {
-      const response = await fetch('/api/puzzle/submit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          userId: puzzleUserId,
-          solution: solutionGrid,
-          solveTimeSeconds,
-        }),
+      const { ok, data } = await postJson('/api/puzzle/submit', {
+        puzzleDate,
+        solution: solutionGrid,
+        solveTimeSeconds,
       });
 
-      const data = await response.json();
+      if (get().gameEntryId !== gameEntryId || get().puzzleDate !== puzzleDate) {
+        return { correct: false, message: 'This game is no longer open.' };
+      }
 
-      if (data.correct) {
+      const correct = ok && data.correct === true;
+      if (correct) {
         set({ gameStatus: 'won' });
         // Save the winning state
         get().saveProgress();
       }
 
       return {
-        correct: data.correct || false,
-        message: data.message || data.error || 'Unknown error',
+        correct,
+        message: applyRefusal(data) || data.message || data.error || 'Unknown error',
       };
     } catch (error) {
       console.error('Error submitting solution:', error);
@@ -474,17 +580,18 @@ export const useGameStore = create<GameState>((set, get) => ({
 
   setNumber: (num, forceValue = false) => {
     const { puzzle, selectedCell, notesMode, gameLocked } = get();
-    if (!puzzle || !selectedCell || gameLocked) return;
+    // A forced value is a paid reveal, so it is shown even if the game locked during the payment
+    if (!puzzle || !selectedCell || (gameLocked && !forceValue)) return;
 
     const { row, col } = selectedCell;
     if (puzzle[row][col].isGiven) return;
-
-    get().pushHistory();
 
     // forceValue bypasses notes mode (used by REVEAL feature)
     if (notesMode && !forceValue) {
       get().toggleNote(num);
     } else {
+      get().pushHistory(row, col);
+
       const newPuzzle = cloneGrid(puzzle);
       newPuzzle[row][col].value = num;
       newPuzzle[row][col].notes.clear();
@@ -503,7 +610,7 @@ export const useGameStore = create<GameState>((set, get) => ({
 
   // Set number with server validation - returns validation result
   setNumberWithValidation: async (num) => {
-    const { puzzle, selectedCell, notesMode, gameLocked, puzzleUserId } = get();
+    const { puzzle, selectedCell, notesMode, gameLocked, puzzleDate, gameEntryId } = get();
     if (!puzzle || !selectedCell || gameLocked) {
       return { correct: false, message: gameLocked ? 'Game is locked' : 'No cell selected' };
     }
@@ -519,7 +626,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       return { correct: true };
     }
 
-    get().pushHistory();
+    const moveId = get().pushHistory(row, col);
 
     // Optimistically update the cell
     const newPuzzle = cloneGrid(puzzle);
@@ -527,74 +634,65 @@ export const useGameStore = create<GameState>((set, get) => ({
     newPuzzle[row][col].notes.clear();
     set({ puzzle: newPuzzle });
 
+    const isSameGame = () =>
+      get().puzzle !== null && get().gameEntryId === gameEntryId && get().puzzleDate === puzzleDate;
+
     // Validate with server
+    let failure: ServerReply = {};
     try {
-      const response = await fetch('/api/puzzle/validate-cell', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          userId: puzzleUserId,
-          row,
-          col,
-          value: num,
-        }),
-      });
+      const { ok, data } = await postJson('/api/puzzle/validate-cell', { puzzleDate, row, col, value: num });
 
-      const data = await response.json();
+      if (ok && typeof data.correct === 'boolean') {
+        const { correct } = data;
+        if (isSameGame()) {
+          const settled = amendMove(get().puzzle!, get().history, moveId, cell => ({ ...cell, hasError: !correct }));
+          set({
+            ...settled,
+            errorCells: findErrorCells(settled.puzzle),
+            lastMistakeMessage: correct ? null : data.message ?? null,
+          });
+          if (!correct) {
+            get().setMistakesState({
+              mistakesCount: data.mistakesCount ?? get().mistakesCount,
+              maxMistakes: data.maxMistakes ?? get().maxMistakes,
+              gameLocked: data.gameLocked ?? get().gameLocked,
+            });
+          }
 
-      if (!data.correct) {
-        // Mark cell as error
-        const errorPuzzle = cloneGrid(get().puzzle!);
-        errorPuzzle[row][col].hasError = true;
-        
-        const errorCells = new Set(get().errorCells);
-        errorCells.add(`${row},${col}`);
-        
-        set({
-          puzzle: errorPuzzle,
-          errorCells,
-          mistakesCount: data.mistakesCount,
-          maxMistakes: data.maxMistakes,
-          gameLocked: data.gameLocked,
-          lastMistakeMessage: data.message,
-          gameStatus: data.gameLocked ? 'locked' : get().gameStatus,
-        });
-      } else {
-        // Remove from error cells if correct (in case user corrected a mistake)
-        const errorCells = new Set(get().errorCells);
-        errorCells.delete(`${row},${col}`);
-        
-        const correctPuzzle = cloneGrid(get().puzzle!);
-        correctPuzzle[row][col].hasError = false;
-        
-        set({
-          puzzle: correctPuzzle,
-          errorCells,
-          lastMistakeMessage: null,
-        });
+          // Save progress after validation
+          get().saveProgress();
+        }
+        return { correct, message: data.message };
       }
-      
-      // Save progress after validation
-      get().saveProgress();
 
-      return {
-        correct: data.correct,
-        message: data.message,
-      };
+      failure = data;
     } catch (error) {
       console.error('Error validating cell:', error);
-      return { correct: false, message: 'Failed to validate cell' };
     }
+
+    if (!isSameGame()) return { correct: false };
+
+    // The number was never checked, so take back this move only
+    const reverted = amendMove(get().puzzle!, get().history, moveId, (_, move) => move.previous);
+    set({
+      puzzle: reverted.puzzle,
+      history: reverted.history.filter(move => move.id !== moveId),
+      errorCells: findErrorCells(reverted.puzzle),
+      lastMistakeMessage: CHECK_FAILED_MESSAGE,
+    });
+    get().saveProgress();
+
+    return { correct: false, message: applyRefusal(failure) || CHECK_FAILED_MESSAGE };
   },
 
   clearCell: () => {
-    const { puzzle, selectedCell } = get();
-    if (!puzzle || !selectedCell) return;
+    const { puzzle, selectedCell, gameLocked } = get();
+    if (!puzzle || !selectedCell || gameLocked) return;
 
     const { row, col } = selectedCell;
     if (puzzle[row][col].isGiven) return;
 
-    get().pushHistory();
+    get().pushHistory(row, col);
 
     const newPuzzle = cloneGrid(puzzle);
     newPuzzle[row][col].value = null;
@@ -620,6 +718,8 @@ export const useGameStore = create<GameState>((set, get) => ({
     const { row, col } = selectedCell;
     if (puzzle[row][col].isGiven || puzzle[row][col].value !== null) return;
 
+    get().pushHistory(row, col);
+
     const newPuzzle = cloneGrid(puzzle);
     const notes = newPuzzle[row][col].notes;
     
@@ -635,35 +735,30 @@ export const useGameStore = create<GameState>((set, get) => ({
     get().saveProgress();
   },
 
-  pushHistory: () => {
+  pushHistory: (row, col) => {
     const { puzzle, history } = get();
-    if (!puzzle) return;
-    
-    const newHistory = [...history, cloneGrid(puzzle)].slice(-50); // Keep last 50 states
-    set({ history: newHistory });
+    const id = nextMoveId++;
+    if (puzzle) {
+      const newHistory = [...history, { id, row, col, previous: puzzle[row][col] }].slice(-50); // Keep last 50 moves
+      set({ history: newHistory });
+    }
+    return id;
   },
 
   undo: () => {
-    const { history } = get();
-    if (history.length === 0) return;
+    const { puzzle, history, gameLocked } = get();
+    if (!puzzle || history.length === 0 || gameLocked) return;
 
-    const previousState = history[history.length - 1];
-    
-    // Rebuild errorCells from the restored puzzle state
-    const newErrorCells = new Set<string>();
-    for (let row = 0; row < 9; row++) {
-      for (let col = 0; col < 9; col++) {
-        if (previousState[row][col].hasError) {
-          newErrorCells.add(`${row},${col}`);
-        }
-      }
-    }
-    
+    const { row, col, previous } = history[history.length - 1];
+    const newPuzzle = cloneGrid(puzzle);
+    newPuzzle[row][col] = previous;
+
     set({
-      puzzle: previousState,
+      puzzle: newPuzzle,
       history: history.slice(0, -1),
-      errorCells: newErrorCells,
+      errorCells: findErrorCells(newPuzzle),
     });
+    get().saveProgress();
   },
 
   checkSolution: () => {

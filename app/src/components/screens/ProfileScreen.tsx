@@ -1,10 +1,9 @@
 'use client';
 
-import { useState, useEffect, useCallback, useRef } from 'react';
-import { useGameStore, getPersistedUserId } from '@/store/gameStore';
+import { useState, useEffect, useCallback } from 'react';
+import { useGameStore } from '@/store/gameStore';
 import { useWallet } from '@/components/MiniKitProvider';
 import { MiniKit } from '@worldcoin/minikit-js';
-import { verifyWorldId, ACTIONS } from '@/lib/worldcoin';
 
 // App configuration
 const APP_ID = process.env.NEXT_PUBLIC_APP_ID || 'app_sodoku_stake';
@@ -51,11 +50,10 @@ export function ProfileScreen() {
     referralCode: storeReferralCode,
     referralEarnings: storeReferralEarnings,
     totalReferrals: storeTotalReferrals,
-    puzzleUserId,
   } = useGameStore();
   
   // Get the actual username from MiniKit/World App
-  const { username: miniKitUsername } = useWallet();
+  const { username: miniKitUsername, signIn, signInError } = useWallet();
   
   // Prefer MiniKit username, fallback to store or 'Anonymous'
   const displayUsername = miniKitUsername || 'Anonymous';
@@ -65,7 +63,6 @@ export function ProfileScreen() {
   const [isLoading, setIsLoading] = useState(false);
   const [isLoadingStats, setIsLoadingStats] = useState(true);
   const [resolvedUserId, setResolvedUserId] = useState<string | null>(null);
-  const userIdResolved = useRef(false);
   const [copySuccess, setCopySuccess] = useState(false);
   const [shareSuccess, setShareSuccess] = useState(false);
   const [showNotificationSettings, setShowNotificationSettings] = useState(false);
@@ -131,7 +128,7 @@ export function ProfileScreen() {
     try {
       // Check if MiniKit is available (running in World App)
       if (MiniKit.isInstalled()) {
-        await MiniKit.commandsAsync.share({
+        await MiniKit.share({
           title: 'Join me on Sodoku Stake! 🧩',
           text: `I'm playing Sodoku Stake and earning real money! Join using my link and we both benefit. 💰`,
           url: inviteLink,
@@ -160,50 +157,11 @@ export function ProfileScreen() {
     }
   };
 
-  // Resolve user ID: from store, localStorage, or World ID verification
   useEffect(() => {
-    const resolveUserId = async () => {
-      // Only resolve once
-      if (userIdResolved.current) return;
-      
-      // Priority 1: Use store's puzzleUserId if available
-      if (puzzleUserId) {
-        console.log('[Profile] Using userId from store');
-        setResolvedUserId(puzzleUserId);
-        userIdResolved.current = true;
-        return;
-      }
-      
-      // Priority 2: Try to get from persisted storage (survives game resets)
-      const persistedUserId = getPersistedUserId();
-      if (persistedUserId) {
-        console.log('[Profile] Using userId from persisted storage');
-        setResolvedUserId(persistedUserId);
-        userIdResolved.current = true;
-        return;
-      }
-      
-      // Priority 3: Verify World ID to get userId
-      console.log('[Profile] Verifying World ID to get userId...');
-      try {
-        const today = new Date().toISOString().split('T')[0];
-        const result = await verifyWorldId(ACTIONS.DAILY_ENTRY, today);
-        if (result.success && result.nullifierHash) {
-          console.log('[Profile] Got userId from World ID verification');
-          setResolvedUserId(result.nullifierHash);
-          userIdResolved.current = true;
-        } else {
-          console.log('[Profile] World ID verification failed or cancelled');
-          setIsLoadingStats(false);
-        }
-      } catch (error) {
-        console.error('[Profile] World ID verification error:', error);
-        setIsLoadingStats(false);
-      }
-    };
-
-    resolveUserId();
-  }, [puzzleUserId]);
+    signIn()
+      .then((user) => setResolvedUserId(user.id))
+      .catch(() => setIsLoadingStats(false));
+  }, [signIn]);
 
   // Fetch user stats from API
   useEffect(() => {
@@ -214,7 +172,7 @@ export function ProfileScreen() {
       
       setIsLoadingStats(true);
       try {
-        const response = await fetch(`/api/user/stats?userId=${resolvedUserId}`);
+        const response = await fetch('/api/user/stats');
         if (response.ok) {
           const data = await response.json();
           if (data.success && data.stats) {
@@ -259,7 +217,7 @@ export function ProfileScreen() {
       if (!resolvedUserId) return;
       
       try {
-        const response = await fetch(`/api/user/notifications?userId=${resolvedUserId}`);
+        const response = await fetch('/api/user/notifications');
         if (response.ok) {
           const prefs = await response.json();
           setNotificationPrefs(prefs);
@@ -304,7 +262,7 @@ export function ProfileScreen() {
       await fetch('/api/user/notifications', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: resolvedUserId, ...newPrefs }),
+        body: JSON.stringify(newPrefs),
       });
       console.log('[Notifications] Preferences saved');
     } catch (error) {
@@ -323,7 +281,7 @@ export function ProfileScreen() {
       
       setIsLoading(true);
       try {
-        const response = await fetch(`/api/referral/stats?userId=${resolvedUserId}`);
+        const response = await fetch('/api/referral/stats');
         if (response.ok) {
           const data = await response.json();
           setReferralStats({
@@ -369,7 +327,7 @@ export function ProfileScreen() {
           <span className="text-3xl">👤</span>
         </div>
         <h1 className="text-xl font-bold">@{displayUsername}</h1>
-        <p className="text-sm text-muted">World ID Verified ✓</p>
+        {signInError && <p className="text-xs text-accent mt-2">{signInError}</p>}
       </div>
 
       {/* Streak Card */}
@@ -566,9 +524,6 @@ export function ProfileScreen() {
               🌟 Top Recruiter
             </div>
           )}
-          <div className="bg-purple-600/10 border border-purple-600/30 rounded-lg px-3 py-1 text-sm">
-            ✓ Verified Human
-          </div>
         </div>
       </div>
 

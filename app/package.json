@@ -12,13 +12,14 @@
     "@supabase/supabase-js": "^2.86.0",
     "@vercel/analytics": "^2.0.1",
     "@worldcoin/mini-apps-ui-kit-react": "^1.4.0",
-    "@worldcoin/minikit-js": "^1.9.8",
+    "@worldcoin/minikit-js": "^2.0.3",
     "dotenv": "^17.2.3",
     "ethers": "^6.16.0",
     "next": "16.0.10",
     "react": "19.2.0",
     "react-dom": "19.2.0",
     "sudoku-gen": "^1.0.2",
+    "viem": "^2.48.7",
     "zustand": "^5.0.9"
   },
   "devDependencies": {

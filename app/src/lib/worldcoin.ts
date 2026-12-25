@@ -2,7 +2,7 @@
  * Worldcoin MiniKit Integration
  * 
  * Handles:
- * - World ID verification (one account per human)
+ * - Wallet sign-in
  * - Payment processing ($1.00 entry, $0.20 reveal)
  * 
  * Payment flow follows Worldcoin best practices:
@@ -13,14 +13,9 @@
  * 3. Backend verifies payment with Worldcoin API (POST /api/payment/confirm)
  */
 
-import { 
-  MiniKit, 
-  Tokens, 
-  VerificationLevel,
-  tokenToDecimals,
-  type MiniAppVerifyActionSuccessPayload,
-  type MiniAppPaymentSuccessPayload,
-} from '@worldcoin/minikit-js';
+import { MiniKit } from '@worldcoin/minikit-js';
+import { Tokens, tokenToDecimals } from '@worldcoin/minikit-js/commands';
+import { getPersistedUserId } from '@/store/gameStore';
 
 // =============================================================================
 // CONSTANTS
@@ -58,20 +53,18 @@ if (typeof window === 'undefined' && process.env.NODE_ENV === 'production') {
 // App ID from World Developer Portal
 export const APP_ID = process.env.NEXT_PUBLIC_APP_ID || 'app_staging_demo';
 
-// Verification actions
-export const ACTIONS = {
-  DAILY_ENTRY: 'sodoku-stake-daily-entry',
-  REVEAL_CELL: 'sodoku-stake-reveal',
-} as const;
+const FETCH_TIMEOUT_MS = 15_000;
+const SIGN_IN_TIMEOUT_MS = 60_000;
+const CONFIRM_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
 
 // =============================================================================
 // TYPES
 // =============================================================================
 
-export interface VerifyResult {
-  success: boolean;
-  nullifierHash?: string;
-  error?: string;
+export interface SignedInUser {
+  id: string;
+  username: string | null;
+  walletAddress: string | null;
 }
 
 export interface PaymentResult {
@@ -135,7 +128,37 @@ export interface ConfirmPaymentResponse {
 }
 
 // =============================================================================
-// WORLD ID VERIFICATION
+// REQUESTS
+// =============================================================================
+
+export async function requestJson<T>(
+  url: string,
+  init: RequestInit = {}
+): Promise<{ ok: boolean; status: number; data: T & { error?: string } }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, { cache: 'no-store', ...init, signal: controller.signal });
+    const data = response.ok ? await response.json() : await response.json().catch(() => ({}));
+    return { ok: response.ok, status: response.status, data };
+  } catch (error) {
+    console.error(`[API] ${url} failed:`, error);
+    throw new Error('Could not reach the server. Check your connection and try again.');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function postJson<T>(url: string, body: unknown) {
+  return requestJson<T>(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+// =============================================================================
+// SIGN-IN
 // =============================================================================
 
 /**
@@ -145,69 +168,85 @@ export function isMiniKitAvailable(): boolean {
   return MiniKit.isInstalled();
 }
 
+let signInInFlight: Promise<SignedInUser> | null = null;
+
 /**
- * Verify user's World ID
- * This proves the user is a unique human
- * 
- * @param action - The action being verified (e.g., 'daily-entry')
- * @param signal - Optional signal to bind to verification (e.g., puzzle date)
+ * Returns the signed-in user, asking for a wallet signature only when there is no valid session.
+ * Concurrent callers share one attempt. Rejects with an Error whose message can be shown to the user.
  */
-export async function verifyWorldId(
-  action: string = ACTIONS.DAILY_ENTRY,
-  signal?: string
-): Promise<VerifyResult> {
-  try {
-    // Check if MiniKit is available
-    if (!MiniKit.isInstalled()) {
-      console.warn('[WorldID] MiniKit not installed - running outside World App');
-      // In development, return a mock success with a consistent ID for testing
-      if (process.env.NODE_ENV === 'development') {
-        // Use a consistent dev ID so stats persist across sessions
-        const DEV_USER_ID = 'dev_mock_nullifier_test_user';
-        return {
-          success: true,
-          nullifierHash: DEV_USER_ID,
-        };
-      }
-      return {
-        success: false,
-        error: 'Please open this app in World App to verify your identity',
-      };
-    }
-
-    // Request verification
-    const { finalPayload } = await MiniKit.commandsAsync.verify({
-      action,
-      signal,
-      verification_level: VerificationLevel.Device, // Device level - phone verification only
+export function ensureSignedIn(): Promise<SignedInUser> {
+  signInInFlight ??= signIn()
+    .catch((error) => {
+      console.error('[Auth] Sign-in failed:', error);
+      throw new Error(getSignInErrorMessage(error));
+    })
+    .finally(() => {
+      signInInFlight = null;
     });
+  return signInInFlight;
+}
 
-    // Check for errors
-    if (!finalPayload || 'error_code' in finalPayload) {
-      const errorPayload = finalPayload as { error_code: string };
-      console.error('[WorldID] Verification failed:', errorPayload?.error_code);
-      return {
-        success: false,
-        error: getVerificationErrorMessage(errorPayload?.error_code),
-      };
-    }
+class SignInError extends Error {}
 
-    // Success!
-    const successPayload = finalPayload as MiniAppVerifyActionSuccessPayload;
-    console.log('[WorldID] Verification successful');
-    
-    return {
-      success: true,
-      nullifierHash: successPayload.nullifier_hash,
-    };
-
-  } catch (error) {
-    console.error('[WorldID] Verification error:', error);
-    return {
-      success: false,
-      error: 'Verification failed. Please try again.',
-    };
+async function signIn(): Promise<SignedInUser> {
+  if (!MiniKit.isInstalled()) {
+    MiniKit.install(APP_ID);
   }
+
+  const session = await requestJson<{ user: SignedInUser }>('/api/auth/me');
+  if (session.ok) return session.data.user;
+  if (session.status !== 401) throw new Error(`Session check returned ${session.status}`);
+
+  if (!MiniKit.isInstalled()) {
+    if (process.env.NODE_ENV === 'development') return verifySignIn({ dev: true });
+    throw new SignInError('Please open this app in World App to play.');
+  }
+
+  const nonce = await requestJson<{ nonce: string }>('/api/auth/nonce');
+  if (!nonce.ok) throw new Error(`Nonce request returned ${nonce.status}`);
+
+  const { data } = await withTimeout(
+    MiniKit.walletAuth({
+      nonce: nonce.data.nonce,
+      statement: 'Sign in to Sodoku Stake to enable prize payouts',
+      expirationTime: new Date(Date.now() + 24 * 60 * 60 * 1000),
+    }),
+    SIGN_IN_TIMEOUT_MS,
+    'World App did not respond. Please try again.'
+  );
+  return verifySignIn({
+    address: data.address,
+    message: data.message,
+    signature: data.signature,
+    previousUserId: getPersistedUserId(),
+  });
+}
+
+async function verifySignIn(body: object): Promise<SignedInUser> {
+  const { ok, data } = await postJson<{ user: SignedInUser }>('/api/auth/verify', body);
+  if (!ok) throw new SignInError(data.error || 'Sign-in failed. Please try again.');
+  return data.user;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new SignInError(message)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function getSignInErrorMessage(error: unknown): string {
+  if (error instanceof SignInError) return error.message;
+  if (getErrorCode(error) === 'user_rejected') return 'Sign-in was cancelled. Please try again.';
+  if (error instanceof Error && error.name === 'CommandUnavailableError') {
+    return 'Please update World App to sign in.';
+  }
+  return 'Could not sign in. Check your connection and try again.';
+}
+
+function getErrorCode(error: unknown): string | undefined {
+  return (error as { code?: string } | null)?.code;
 }
 
 // =============================================================================
@@ -219,33 +258,22 @@ export async function verifyWorldId(
  * This generates a secure reference ID that we'll use to verify the payment later
  */
 async function initiatePayment(
-  userId: string,
   type: 'entry' | 'reveal' | 'extra_life',
   puzzleDate: string,
-  cellPosition?: { row: number; col: number },
-  gameEntryId?: string
+  details: {
+    cellPosition?: { row: number; col: number };
+    gameEntryId?: string;
+    username?: string;
+  }
 ): Promise<InitiatePaymentResponse> {
   try {
-    // Get user info from MiniKit (includes wallet address)
-    const userInfo = getUserInfo();
-    
-    const response = await fetch('/api/payment/initiate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        userId,
-        type,
-        puzzleDate,
-        cellPosition,
-        gameEntryId,
-        username: userInfo?.username,
-        walletAddress: userInfo?.walletAddress,
-      }),
+    const { ok, data } = await postJson<InitiatePaymentResponse>('/api/payment/initiate', {
+      type,
+      puzzleDate,
+      ...details,
     });
 
-    const data = await response.json();
-
-    if (!response.ok || !data.success) {
+    if (!ok || !data.success) {
       return {
         success: false,
         error: data.error || 'Failed to initiate payment',
@@ -301,8 +329,9 @@ async function sendPayment(
       };
     }
 
-    // Request payment with the backend-generated reference
-    const { finalPayload } = await MiniKit.commandsAsync.pay({
+    // Request payment with the backend-generated reference.
+    // No timeout: the money may already have moved.
+    const { data } = await MiniKit.pay({
       reference,
       to: destinationWallet,
       tokens: [
@@ -314,293 +343,183 @@ async function sendPayment(
       description,
     });
 
-    // Check for errors
-    if (!finalPayload || 'error_code' in finalPayload) {
-      const errorPayload = finalPayload as { error_code: string };
-      console.error('[Payment] MiniKit payment failed:', errorPayload?.error_code);
-      return {
-        success: false,
-        error: getPaymentErrorMessage(errorPayload?.error_code),
-      };
-    }
-
-    // Success!
-    const successPayload = finalPayload as MiniAppPaymentSuccessPayload;
-    console.log('[Payment] MiniKit payment successful:', successPayload.transaction_id);
+    console.log('[Payment] MiniKit payment successful:', data.transactionId);
     
     return {
       success: true,
-      transactionId: successPayload.transaction_id,
+      transactionId: data.transactionId,
     };
 
   } catch (error) {
     console.error('[Payment] MiniKit error:', error);
     return {
       success: false,
-      error: 'Payment failed. Please try again.',
+      error: getPaymentErrorMessage(getErrorCode(error)),
     };
   }
 }
 
 /**
  * Step 3: Confirm payment on the backend
- * This verifies the payment with Worldcoin API and processes the action
+ * This verifies the payment with Worldcoin API and processes the action.
+ * The route is idempotent, so a lost response is retried rather than reported as a failed payment.
  */
 async function confirmPayment(
   reference: string,
   transactionId: string
-): Promise<ConfirmPaymentResponse> {
-  try {
-    const response = await fetch('/api/payment/confirm', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+): Promise<ConfirmPaymentResponse & { unresolved?: boolean }> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const { ok, status, data } = await postJson<ConfirmPaymentResponse>('/api/payment/confirm', {
         reference,
         transaction_id: transactionId,
-      }),
-    });
+      });
 
-    const data = await response.json();
-
-    if (!response.ok || !data.success) {
-      return {
-        success: false,
-        error: data.error || 'Failed to confirm payment',
-      };
+      if (ok && data.success) return data;
+      if (status < 500) {
+        return {
+          success: false,
+          error: data.error || 'Failed to confirm payment',
+        };
+      }
+      console.error('[Payment] Confirm returned', status, data.error);
+    } catch (error) {
+      console.error('[Payment] Confirm error:', error);
     }
 
-    return data as ConfirmPaymentResponse;
-
-  } catch (error) {
-    console.error('[Payment] Confirm error:', error);
-    return {
-      success: false,
-      error: 'Failed to confirm payment',
-    };
+    if (attempt === CONFIRM_RETRY_DELAYS_MS.length) {
+      return {
+        success: false,
+        unresolved: true,
+        error: 'Your payment was sent, but we could not confirm it yet. Please try again. You will not be charged twice.',
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, CONFIRM_RETRY_DELAYS_MS[attempt]));
   }
+}
+
+const UNCONFIRMED_PAYMENTS_KEY = 'sodoku_stake_unconfirmed_payments';
+
+type SentPayment = { reference: string; transactionId: string };
+
+function loadUnconfirmedPayments(): Record<string, SentPayment> {
+  try {
+    return JSON.parse(localStorage.getItem(UNCONFIRMED_PAYMENTS_KEY) || '{}');
+  } catch {
+    return {};
+  }
+}
+
+function saveUnconfirmedPayments(payments: Record<string, SentPayment>): void {
+  try {
+    localStorage.setItem(UNCONFIRMED_PAYMENTS_KEY, JSON.stringify(payments));
+  } catch (error) {
+    console.error('[Payment] Could not remember the payment on this device:', error);
+  }
+}
+
+/**
+ * Complete secure payment flow: initiate → pay → confirm.
+ * A sent payment is remembered until it is confirmed, so trying again confirms it instead of charging twice.
+ *
+ * @param target - What is being bought, so only the same purchase resumes the payment
+ */
+async function payAndConfirm(
+  type: 'entry' | 'reveal' | 'extra_life',
+  userId: string,
+  puzzleDate: string,
+  target: string,
+  details: Parameters<typeof initiatePayment>[2],
+  description: string,
+  toAddress?: string
+): Promise<PaymentResult> {
+  const key = [puzzleDate, userId, type, target].join('|');
+  let sent: SentPayment | undefined = loadUnconfirmedPayments()[key];
+
+  if (!sent) {
+    const initResult = await initiatePayment(type, puzzleDate, details);
+    if (!initResult.success) return { success: false, error: initResult.error };
+
+    const payResult = await sendPayment(
+      initResult.reference!,
+      initResult.tokenAmount!,
+      description,
+      toAddress
+    );
+    if (!payResult.success) return { success: false, error: payResult.error };
+
+    sent = { reference: initResult.reference!, transactionId: payResult.transactionId! };
+    const todays = Object.entries(loadUnconfirmedPayments()).filter(([k]) => k.startsWith(`${puzzleDate}|`));
+    saveUnconfirmedPayments({ ...Object.fromEntries(todays), [key]: sent });
+  }
+
+  const { unresolved, ...confirmResult } = await confirmPayment(sent.reference, sent.transactionId);
+  if (!unresolved) {
+    const remaining = loadUnconfirmedPayments();
+    delete remaining[key];
+    saveUnconfirmedPayments(remaining);
+  }
+
+  return { ...confirmResult, ...sent };
 }
 
 /**
  * Process entry fee payment ($1.00 USDC)
- * Complete secure payment flow: initiate → pay → confirm
  * 
- * @param userId - User's World ID nullifier hash
+ * @param userId - The signed-in user's id
  * @param puzzleDate - The date of the puzzle being entered
+ * @param username - Shown on the leaderboard
  */
-export async function payEntryFee(
+export function payEntryFee(
   userId: string,
-  puzzleDate: string
+  puzzleDate: string,
+  username?: string
 ): Promise<PaymentResult> {
-  console.log('[Payment] Starting entry fee flow...');
-
-  // Step 1: Initiate payment on backend
-  const initResult = await initiatePayment(userId, 'entry', puzzleDate);
-  if (!initResult.success) {
-    return {
-      success: false,
-      error: initResult.error,
-    };
-  }
-
-  console.log('[Payment] Initiated with reference:', initResult.reference);
-
-  // Step 2: Send payment via MiniKit
-  const payResult = await sendPayment(
-    initResult.reference!,
-    initResult.tokenAmount!,
-    `Sodoku Stake Entry - ${puzzleDate}`
-  );
-
-  if (!payResult.success) {
-    return {
-      success: false,
-      error: payResult.error,
-    };
-  }
-
-  console.log('[Payment] Payment sent, transaction:', payResult.transactionId);
-
-  // Step 3: Confirm payment on backend (verifies with Worldcoin API)
-  const confirmResult = await confirmPayment(
-    initResult.reference!,
-    payResult.transactionId!
-  );
-
-  if (!confirmResult.success) {
-    return {
-      success: false,
-      error: confirmResult.error,
-    };
-  }
-
-  console.log('[Payment] Entry confirmed! Puzzle ready.');
-
-  return {
-    success: true,
-    transactionId: payResult.transactionId,
-    reference: initResult.reference,
-    puzzle: confirmResult.puzzle,
-    date: confirmResult.date,
-    difficulty: confirmResult.difficulty,
-    entryId: confirmResult.entryId,
-    userStats: confirmResult.userStats,
-  };
+  return payAndConfirm('entry', userId, puzzleDate, '', { username }, `Sodoku Stake Entry - ${puzzleDate}`);
 }
 
 /**
  * Process reveal payment ($0.20 USDC)
- * Complete secure payment flow: initiate → pay → confirm
  * 
- * @param userId - User's World ID nullifier hash
+ * @param userId - The signed-in user's id
  * @param puzzleDate - The date of the puzzle
- * @param cellPosition - The cell being revealed (for reference)
+ * @param cellPosition - The cell being revealed
  */
-export async function payRevealFee(
+export function payRevealFee(
   userId: string,
   puzzleDate: string,
   cellPosition: { row: number; col: number }
 ): Promise<PaymentResult> {
-  console.log('[Payment] Starting reveal fee flow...');
-
-  // Step 1: Initiate payment on backend
-  const initResult = await initiatePayment(userId, 'reveal', puzzleDate, cellPosition);
-  if (!initResult.success) {
-    return {
-      success: false,
-      error: initResult.error,
-    };
-  }
-
-  console.log('[Payment] Initiated reveal with reference:', initResult.reference);
-
-  // Step 2: Send payment via MiniKit - Reveal fees go DIRECTLY to developer wallet
-  // (not prize pool, as per PRD section 5.4)
-  const payResult = await sendPayment(
-    initResult.reference!,
-    initResult.tokenAmount!,
-    `Sodoku Stake - Reveal Cell`,
-    DEVELOPER_WALLET // Revenue goes directly to developer, not platform wallet
+  return payAndConfirm(
+    'reveal',
+    userId,
+    puzzleDate,
+    `${cellPosition.row},${cellPosition.col}`,
+    { cellPosition },
+    'Sodoku Stake - Reveal Cell',
+    DEVELOPER_WALLET // Revenue goes directly to developer, not the prize pool
   );
-
-  if (!payResult.success) {
-    return {
-      success: false,
-      error: payResult.error,
-    };
-  }
-
-  console.log('[Payment] Reveal payment sent, transaction:', payResult.transactionId);
-
-  // Step 3: Confirm payment on backend (verifies with Worldcoin API)
-  const confirmResult = await confirmPayment(
-    initResult.reference!,
-    payResult.transactionId!
-  );
-
-  if (!confirmResult.success) {
-    return {
-      success: false,
-      error: confirmResult.error,
-    };
-  }
-
-  console.log('[Payment] Reveal confirmed! Value:', confirmResult.value);
-
-  return {
-    success: true,
-    transactionId: payResult.transactionId,
-    reference: initResult.reference,
-    value: confirmResult.value,
-    row: confirmResult.row,
-    col: confirmResult.col,
-  };
 }
 
 /**
- * Process extra life payment ($0.25 USDC)
- * Complete secure payment flow: initiate → pay → confirm
- * 
+ * Process extra life payment ($0.25 USDC), which adds to the prize pool.
  * Allows user to continue playing after making too many mistakes.
  * 
- * @param userId - User's World ID nullifier hash
+ * @param userId - The signed-in user's id
  * @param puzzleDate - The date of the puzzle
  * @param gameEntryId - The game entry ID to add extra life to
  */
-export async function payExtraLife(
+export function payExtraLife(
   userId: string,
   puzzleDate: string,
   gameEntryId: string
 ): Promise<PaymentResult> {
-  console.log('[Payment] Starting extra life fee flow...');
-
-  // Step 1: Initiate payment on backend
-  const initResult = await initiatePayment(userId, 'extra_life', puzzleDate, undefined, gameEntryId);
-  if (!initResult.success) {
-    return {
-      success: false,
-      error: initResult.error,
-    };
-  }
-
-  console.log('[Payment] Initiated extra life with reference:', initResult.reference);
-
-  // Step 2: Send payment via MiniKit - Extra life adds to prize pool
-  const payResult = await sendPayment(
-    initResult.reference!,
-    initResult.tokenAmount!,
-    `Sodoku Stake - Extra Life`
-    // No address specified = defaults to PLATFORM_WALLET (prize pool)
-  );
-
-  if (!payResult.success) {
-    return {
-      success: false,
-      error: payResult.error,
-    };
-  }
-
-  console.log('[Payment] Extra life payment sent, transaction:', payResult.transactionId);
-
-  // Step 3: Confirm payment on backend (verifies with Worldcoin API)
-  const confirmResult = await confirmPayment(
-    initResult.reference!,
-    payResult.transactionId!
-  );
-
-  if (!confirmResult.success) {
-    return {
-      success: false,
-      error: confirmResult.error,
-    };
-  }
-
-  console.log('[Payment] Extra life confirmed! New max mistakes:', confirmResult.maxMistakes);
-
-  return {
-    success: true,
-    transactionId: payResult.transactionId,
-    reference: initResult.reference,
-    mistakesCount: confirmResult.mistakesCount,
-    maxMistakes: confirmResult.maxMistakes,
-    gameLocked: confirmResult.gameLocked,
-  };
+  return payAndConfirm('extra_life', userId, puzzleDate, gameEntryId, { gameEntryId }, 'Sodoku Stake - Extra Life');
 }
 
 // =============================================================================
 // ERROR MESSAGES
 // =============================================================================
-
-function getVerificationErrorMessage(errorCode: string | undefined): string {
-  const messages: Record<string, string> = {
-    'verification_rejected': 'Verification was rejected. Please try again.',
-    'already_verified': 'You have already verified for this action.',
-    'max_verifications_reached': 'Maximum verifications reached for this action.',
-    'credential_expired': 'Your World ID credentials have expired.',
-    'invalid_signal': 'Invalid verification signal.',
-    'generic_error': 'Verification failed. Please try again.',
-  };
-  return messages[errorCode || ''] || 'Verification failed. Please try again.';
-}
 
 function getPaymentErrorMessage(errorCode: string | undefined): string {
   const messages: Record<string, string> = {
@@ -610,6 +529,7 @@ function getPaymentErrorMessage(errorCode: string | undefined): string {
     'invalid_receiver': 'Invalid payment recipient. Please contact support.',
     'transaction_failed': 'Transaction failed. Please try again.',
     'input_error': 'Invalid payment details. Please try again.',
+    'user_blocked': 'Payments are not available in your region.',
     'generic_error': 'Payment failed. Please try again.',
   };
   return messages[errorCode || ''] || 'Payment failed. Please try again.';
@@ -625,52 +545,4 @@ function getPaymentErrorMessage(errorCode: string | undefined): string {
 export function formatUSDC(amountInSmallestUnit: string): string {
   const amount = parseInt(amountInSmallestUnit, 10) / 1_000_000;
   return `$${amount.toFixed(2)}`;
-}
-
-/**
- * Get user info from MiniKit (if available)
- * 
- * The wallet address is captured during walletAuth in MiniKitProvider.
- * We access it via the global getter functions.
- * 
- * Per World App docs: https://docs.world.org/mini-apps/commands/wallet-auth
- * - Wallet address: Available after walletAuth command
- * - Username: MiniKit.user?.username
- */
-export function getUserInfo(): { username?: string; walletAddress?: string } | null {
-  // Import the global getters dynamically to avoid circular dependencies
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const { getGlobalWalletAddress, getGlobalUsername } = require('@/components/MiniKitProvider');
-  
-  // First try to get from our global state (set by walletAuth in MiniKitProvider)
-  let walletAddress = getGlobalWalletAddress();
-  let username = getGlobalUsername();
-  
-  // Fallback: try MiniKit directly (in case walletAuth set it there)
-  if (!walletAddress && MiniKit.isInstalled()) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const minikit = MiniKit as any;
-    walletAddress = minikit.walletAddress;
-  }
-  
-  // Fallback for username
-  if (!username && MiniKit.isInstalled()) {
-    username = MiniKit.user?.username;
-  }
-  
-  // Dev mode fallback
-  if (!walletAddress && !MiniKit.isInstalled() && process.env.NODE_ENV === 'development') {
-    walletAddress = '0xDevMockWallet1234567890abcdef1234567890ab';
-    username = username || 'DevUser';
-  }
-  
-  console.log('[MiniKit] User info:', {
-    username: username || 'null',
-    walletAddress: walletAddress ? `${walletAddress.substring(0, 10)}...` : 'null',
-  });
-  
-  return {
-    username: username || undefined,
-    walletAddress: walletAddress || undefined,
-  };
 }

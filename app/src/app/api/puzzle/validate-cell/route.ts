@@ -1,15 +1,32 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getOrCreateDailyPuzzle, getOrCreateUser, getUserEntry, recordMistake } from '@/lib/db';
+import { getOrCreateDailyPuzzle, getUserEntry, recordGuess } from '@/lib/db';
+import type { GameEntry } from '@/types/database';
+import { getSessionUser, notSignedInResponse } from '@/lib/auth';
 import { getTodayDate } from '@/lib/supabase';
 import { generateVariantMapping } from '@/lib/variant';
+
+function lockedResponse(entry: GameEntry) {
+  const message = 'Game is locked due to too many mistakes. Purchase an extra life to continue.';
+  return NextResponse.json(
+    {
+      error: message,
+      code: 'game_locked',
+      message,
+      mistakesCount: Math.max(entry.mistakes_count, entry.max_mistakes),
+      maxMistakes: entry.max_mistakes,
+      gameLocked: true,
+    },
+    { status: 403 }
+  );
+}
 
 /**
  * POST /api/puzzle/validate-cell
  * 
- * Validates a single cell entry and tracks mistakes.
+ * Validates a single cell entry and tracks mistakes for the signed-in user.
  * 
  * Body:
- * - userId: User's unique identifier (World ID nullifier hash)
+ * - puzzleDate: Date of the puzzle being played (optional, defaults to today)
  * - row: Row index (0-8)
  * - col: Column index (0-8)
  * - value: The value entered by the user (1-9)
@@ -23,17 +40,13 @@ import { generateVariantMapping } from '@/lib/variant';
  */
 export async function POST(request: NextRequest) {
   try {
+    const user = await getSessionUser(request);
+    if (!user) return notSignedInResponse();
+
     const body = await request.json();
-    const { userId: worldIdHash, row, col, value } = body;
+    const { puzzleDate, row, col, value } = body;
 
     // Validate request
-    if (!worldIdHash) {
-      return NextResponse.json(
-        { error: 'Missing userId' },
-        { status: 400 }
-      );
-    }
-
     if (row === undefined || col === undefined || row < 0 || row > 8 || col < 0 || col > 8) {
       return NextResponse.json(
         { error: 'Invalid cell position' },
@@ -50,8 +63,13 @@ export async function POST(request: NextRequest) {
 
     const today = getTodayDate();
 
-    // Get user and their entry
-    const user = await getOrCreateUser(worldIdHash);
+    if (puzzleDate && puzzleDate !== today) {
+      return NextResponse.json(
+        { error: "This day's puzzle has ended", code: 'puzzle_expired' },
+        { status: 409 }
+      );
+    }
+
     const entry = await getUserEntry(user.id, today);
 
     if (!entry) {
@@ -71,15 +89,7 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    if (entry.game_locked) {
-      return NextResponse.json({
-        correct: false,
-        message: 'Game is locked due to too many mistakes. Purchase an extra life to continue.',
-        mistakesCount: entry.mistakes_count,
-        maxMistakes: entry.max_mistakes,
-        gameLocked: true,
-      });
-    }
+    if (entry.game_locked) return lockedResponse(entry);
 
     // Get today's puzzle solution
     const { solution: baseSolution } = await getOrCreateDailyPuzzle(today);
@@ -92,6 +102,9 @@ export async function POST(request: NextRequest) {
     // Check if the value is correct
     const isCorrect = value === expectedValue;
 
+    const guess = await recordGuess(entry.id, isCorrect);
+    if (!guess) return lockedResponse(entry);
+
     if (isCorrect) {
       // Value is correct - no mistake recorded
       return NextResponse.json({
@@ -103,15 +116,12 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    // Value is incorrect - record the mistake
-    const mistakeResult = await recordMistake(entry.id);
-    
     // Calculate remaining chances
-    const chancesLeft = mistakeResult.maxMistakes - mistakeResult.mistakesCount;
+    const chancesLeft = guess.maxMistakes - guess.mistakesCount;
     
     // Determine the appropriate message
     let message: string;
-    if (mistakeResult.gameLocked) {
+    if (guess.gameLocked) {
       message = "Oh no! You've made too many mistakes and cannot continue. Purchase an extra life to keep playing!";
     } else if (chancesLeft === 1) {
       // On last life - show warning
@@ -120,14 +130,14 @@ export async function POST(request: NextRequest) {
       message = `Incorrect! You have ${chancesLeft} chances left.`;
     }
 
-    console.log(`[Validate] User ${user.id.substring(0, 16)}... made mistake ${mistakeResult.mistakesCount}/${mistakeResult.maxMistakes} at [${row},${col}], ${chancesLeft} chances left`);
+    console.log(`[Validate] User ${user.id.substring(0, 16)}... made mistake ${guess.mistakesCount}/${guess.maxMistakes} at [${row},${col}], ${chancesLeft} chances left`);
 
     return NextResponse.json({
       correct: false,
       message,
-      mistakesCount: mistakeResult.mistakesCount,
-      maxMistakes: mistakeResult.maxMistakes,
-      gameLocked: mistakeResult.gameLocked,
+      mistakesCount: guess.mistakesCount,
+      maxMistakes: guess.maxMistakes,
+      gameLocked: guess.gameLocked,
     });
 
   } catch (error) {

@@ -6,6 +6,7 @@ import { payRevealFee } from '@/lib/worldcoin';
 
 export function NumberPad() {
   const { 
+    selectCell,
     setNumber, 
     setNumberWithValidation,
     clearCell, 
@@ -68,6 +69,8 @@ export function NumberPad() {
         throw new Error('Payment confirmed but reveal value missing');
       }
       
+      // The selection may have moved during the payment
+      selectCell(row, col);
       // Set the revealed number in the puzzle (forceValue=true to bypass notes mode)
       setNumber(payResult.value, true);
       setShowHintConfirm(false);
@@ -171,7 +174,13 @@ export function NumberPad() {
       <div className="grid grid-cols-4 gap-2">
         <button
           onClick={undo}
-          className="flex items-center justify-center gap-1 py-3 bg-card border border-border rounded-lg text-sm font-medium hover:border-primary transition-all"
+          disabled={gameLocked}
+          className={`
+            flex items-center justify-center gap-1 py-3
+            bg-card border border-border rounded-lg text-sm font-medium
+            transition-all
+            ${gameLocked ? 'opacity-50 cursor-not-allowed' : 'hover:border-primary'}
+          `}
         >
           <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
             <path d="M3 7v6h6" />

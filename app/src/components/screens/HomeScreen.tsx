@@ -3,7 +3,7 @@
 import { useGameStore } from '@/store/gameStore';
 import { useWallet } from '@/components/MiniKitProvider';
 import { useEffect, useState, useRef } from 'react';
-import { verifyWorldId, payEntryFee, isMiniKitAvailable, ACTIONS } from '@/lib/worldcoin';
+import { payEntryFee, isMiniKitAvailable, requestJson, type SignedInUser } from '@/lib/worldcoin';
 
 interface YesterdayStats {
   failureRate: number;
@@ -29,12 +29,59 @@ interface SessionResponse {
   };
 }
 
+const getTodayDate = () => {
+  const now = new Date();
+  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-${String(now.getUTCDate()).padStart(2, '0')}`;
+};
+
+async function fetchSession(): Promise<SessionResponse> {
+  const { ok, data } = await requestJson<SessionResponse>('/api/game/session');
+  if (!ok || !data.success) {
+    throw new Error(data.error || 'Could not check for a saved game. Please try again.');
+  }
+  return data;
+}
+
+function applySession(data: SessionResponse, user: SignedInUser): boolean {
+  const { setUserInfo, restoreGameSession, setGameStatus } = useGameStore.getState();
+
+  if (data.userStats) {
+    setUserInfo({
+      username: user.username || 'Player',
+      walletAddress: user.walletAddress || '',
+      streak: data.userStats.currentStreak,
+      insurance: data.userStats.hasStreakInsurance,
+    });
+  }
+
+  if (!data.hasSession || !data.puzzle || !data.date || !data.entryId) return false;
+
+  restoreGameSession({
+    puzzle: data.puzzle,
+    date: data.date,
+    userId: user.id,
+    entryId: data.entryId,
+    status: data.status || 'in_progress',
+    mistakesCount: data.mistakesCount || 0,
+    maxMistakes: data.maxMistakes || 3,
+    gameLocked: data.gameLocked || false,
+  });
+
+  if (data.status === 'won') {
+    setGameStatus('won');
+  } else if (data.status === 'lost' || data.gameLocked) {
+    setGameStatus('locked');
+  } else {
+    setGameStatus('playing');
+  }
+  return true;
+}
+
 export function HomeScreen() {
   const { 
     setScreen, 
     setGameStatus, 
     setPuzzleFromServer,
-    restoreGameSession,
     setUserInfo,
     setTodayStats,
     currentStreak, 
@@ -42,132 +89,48 @@ export function HomeScreen() {
     todayPlayers,
     todaySuccessRate,
     prizePool,
-    gameStatus,
-    puzzle,
-    puzzleUserId,
+    gameStatus: storedGameStatus,
+    puzzle: storedPuzzle,
+    puzzleDate,
   } = useGameStore();
   
   // Get the actual username from MiniKit/World App
-  const { username: miniKitUsername } = useWallet();
+  const { user, username, signIn, signInError } = useWallet();
 
   const [timeRemaining, setTimeRemaining] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const [step, setStep] = useState<'idle' | 'verifying' | 'paying' | 'loading' | 'restoring'>('idle');
+  const [step, setStep] = useState<'idle' | 'signing_in' | 'paying' | 'loading'>('idle');
   const [yesterdayStats, setYesterdayStats] = useState<YesterdayStats | null>(null);
-  const sessionCheckDone = useRef(false);
+  const [today, setToday] = useState(getTodayDate);
+  const playInProgress = useRef(false);
 
-  // Get today's date for puzzle (defined early for use in session check)
-  const getTodayDate = () => {
-    const now = new Date();
-    return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-${String(now.getUTCDate()).padStart(2, '0')}`;
-  };
+  // The store keeps yesterday's game after midnight UTC, but it can no longer be played
+  const isTodaysGame = puzzleDate === today;
+  const puzzle = isTodaysGame ? storedPuzzle : null;
+  const gameStatus = isTodaysGame ? storedGameStatus : 'not_started';
 
-  // Check for existing game session on mount (only once)
+  // Look for an existing game in the background; Play stays usable and does its own check
   useEffect(() => {
-    const checkExistingSession = async () => {
-      // Only check once per mount
-      if (sessionCheckDone.current) return;
-      sessionCheckDone.current = true;
-      
-      // If we already have a puzzle loaded and game is in progress, no need to check
-      if (puzzle && (gameStatus === 'playing' || gameStatus === 'locked')) {
-        console.log('[HomeScreen] Game already in progress, skipping session check');
-        return;
-      }
-      
-      setStep('restoring');
-      console.log('[HomeScreen] Checking for existing game session...');
-      
-      try {
-        const todayDate = getTodayDate();
-        
-        // First, check if we have a stored userId from a previous session
-        // This helps in dev mode where each verifyWorldId call generates a new mock nullifier
-        let userId: string | null = null;
-        
-        try {
-          const storedGameState = localStorage.getItem('sodoku_stake_game_state');
-          if (storedGameState) {
-            const parsed = JSON.parse(storedGameState);
-            // Only use stored userId if it's from today
-            if (parsed.puzzleDate === todayDate && parsed.puzzleUserId) {
-              userId = parsed.puzzleUserId;
-              console.log('[HomeScreen] Using stored userId from localStorage');
-            }
-          }
-        } catch (e) {
-          console.log('[HomeScreen] No valid stored session found');
-        }
-        
-        // If no stored userId, verify World ID to get one
-        if (!userId) {
-          const verifyResult = await verifyWorldId(ACTIONS.DAILY_ENTRY, todayDate);
-          
-          if (!verifyResult.success || !verifyResult.nullifierHash) {
-            console.log('[HomeScreen] World ID verification needed for session check');
-            setStep('idle');
-            return;
-          }
-          
-          userId = verifyResult.nullifierHash;
-        }
-        
-        // Check if user has an existing session
-        const response = await fetch(`/api/game/session?userId=${encodeURIComponent(userId)}`);
-        const data: SessionResponse = await response.json();
-        
-        if (!data.success) {
-          console.error('[HomeScreen] Session check failed:', data.error);
-          setStep('idle');
-          return;
-        }
-        
-        // Update user info with streak from API if available
-        if (data.userStats) {
-          setUserInfo({
-            username: miniKitUsername || 'Player',
-            walletAddress: '',
-            streak: data.userStats.currentStreak,
-            insurance: data.userStats.hasStreakInsurance,
-          });
-        }
+    if (!user || playInProgress.current) return;
 
-        if (data.hasSession && data.puzzle && data.date && data.entryId) {
-          console.log(`[HomeScreen] Found existing session: status=${data.status}, mistakes=${data.mistakesCount}/${data.maxMistakes}`);
-          
-          // Restore the game session
-          restoreGameSession({
-            puzzle: data.puzzle,
-            date: data.date,
-            userId: userId,
-            entryId: data.entryId,
-            status: data.status || 'in_progress',
-            mistakesCount: data.mistakesCount || 0,
-            maxMistakes: data.maxMistakes || 3,
-            gameLocked: data.gameLocked || false,
-          });
-          
-          // Set appropriate game status
-          if (data.status === 'won') {
-            setGameStatus('won');
-          } else if (data.status === 'lost' || data.gameLocked) {
-            setGameStatus('locked');
-          } else {
-            setGameStatus('playing');
-          }
-        } else {
-          console.log('[HomeScreen] No existing session found');
-        }
-        
-      } catch (err) {
-        console.error('[HomeScreen] Error checking session:', err);
-      } finally {
-        setStep('idle');
-      }
+    const current = useGameStore.getState();
+    if (
+      current.puzzleDate === today &&
+      (current.gameStatus === 'playing' || current.gameStatus === 'locked')
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    fetchSession()
+      .then((session) => {
+        if (!cancelled && !playInProgress.current) applySession(session, user);
+      })
+      .catch((err) => console.error('[HomeScreen] Error checking session:', err));
+    return () => {
+      cancelled = true;
     };
-    
-    checkExistingSession();
-  }, []); // Empty deps - run only once on mount
+  }, [user, today]);
   
   // Fetch today's stats from the API
   useEffect(() => {
@@ -205,6 +168,7 @@ export function HomeScreen() {
   // Calculate time until midnight UTC
   useEffect(() => {
     const updateTimer = () => {
+      setToday(getTodayDate());
       const now = new Date();
       const midnight = new Date(now);
       midnight.setUTCHours(24, 0, 0, 0);
@@ -231,30 +195,25 @@ export function HomeScreen() {
 
     setError(null);
     setGameStatus('paying');
+    playInProgress.current = true;
     
     try {
-      // Step 1: Verify World ID
-      setStep('verifying');
-      console.log('[Entry] Starting World ID verification...');
-      
-      const todayDate = getTodayDate();
-      const verifyResult = await verifyWorldId(ACTIONS.DAILY_ENTRY, todayDate);
-      
-      if (!verifyResult.success) {
-        throw new Error(verifyResult.error || 'World ID verification failed');
+      setStep('signing_in');
+      const signedInUser = await signIn();
+
+      // Never charge someone who already has a game today
+      const session = await fetchSession();
+      if (applySession(session, signedInUser)) {
+        if (session.status !== 'won') setScreen('puzzle');
+        return;
       }
       
-      const userId = verifyResult.nullifierHash!;
-      console.log('[Entry] World ID verified:', userId.substring(0, 16) + '...');
-      
-      // User info will be updated after payment confirmation (with real streak from API)
-      
-      // Step 2: Process payment (secure backend-first flow)
-      // This now does: initiate → pay → confirm, and returns puzzle on success
+      // Process payment (secure backend-first flow)
+      // This does: initiate → pay → confirm, and returns puzzle on success
       setStep('paying');
       console.log('[Entry] Processing $1.00 entry fee (secure flow)...');
       
-      const payResult = await payEntryFee(userId, todayDate);
+      const payResult = await payEntryFee(signedInUser.id, session.date || getTodayDate(), username || undefined);
       
       if (!payResult.success) {
         throw new Error(payResult.error || 'Payment failed');
@@ -269,7 +228,6 @@ export function HomeScreen() {
       
       setStep('loading');
       
-      console.log(`🧩 Puzzle ready for ${userId.substring(0, 16)}...`);
       console.log(`📅 Date: ${payResult.date}`);
       console.log(`📊 Difficulty: ${payResult.difficulty}`);
       console.log(`🎫 Entry ID: ${payResult.entryId}`);
@@ -277,15 +235,15 @@ export function HomeScreen() {
       // Update user info with streak from payment confirmation
       if (payResult.userStats) {
         setUserInfo({
-          username: miniKitUsername || 'Player',
-          walletAddress: '',
+          username: username || 'Player',
+          walletAddress: signedInUser.walletAddress || '',
           streak: payResult.userStats.currentStreak,
           insurance: payResult.userStats.hasStreakInsurance,
         });
       }
       
       // Set puzzle in store (puzzle comes from payment confirmation)
-      setPuzzleFromServer(payResult.puzzle, payResult.date, userId, payResult.entryId);
+      setPuzzleFromServer(payResult.puzzle, payResult.date, signedInUser.id, payResult.entryId);
       setScreen('puzzle');
       
     } catch (err) {
@@ -293,6 +251,7 @@ export function HomeScreen() {
       setError(err instanceof Error ? err.message : 'Failed to start game');
       setGameStatus('not_started');
     } finally {
+      playInProgress.current = false;
       setStep('idle');
     }
   };
@@ -303,10 +262,8 @@ export function HomeScreen() {
     if ((gameStatus === 'playing' || gameStatus === 'locked') && puzzle) return '▶️ Continue Playing';
     
     switch (step) {
-      case 'restoring':
-        return '🔄 Checking for saved game...';
-      case 'verifying':
-        return '🔐 Verifying Identity...';
+      case 'signing_in':
+        return '🔐 Signing In...';
       case 'paying':
         return '💳 Processing Payment...';
       case 'loading':
@@ -441,9 +398,9 @@ export function HomeScreen() {
       </p>
 
       {/* Error Message */}
-      {error && (
+      {step === 'idle' && (error || signInError) && (
         <div className="mt-2 p-3 bg-accent/10 border border-accent/30 rounded-lg">
-          <p className="text-xs text-accent text-center">{error}</p>
+          <p className="text-xs text-accent text-center">{error || signInError}</p>
         </div>
       )}
 

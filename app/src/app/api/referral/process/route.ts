@@ -3,30 +3,24 @@
  * 
  * POST /api/referral/process
  * 
- * Associates a new user with their referrer via referral code.
+ * Associates the signed-in user with their referrer via referral code.
  * Should be called when a user first signs up via a referral link.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
 import { 
-  getOrCreateUser, 
   setUserReferrer,
   getUserByReferralCode,
-  getUserById,
 } from '@/lib/db';
+import { getSessionUser, notSignedInResponse } from '@/lib/auth';
 import { sendReferralSignupNotification } from '@/lib/notifications';
 
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { userId, referralCode } = body;
+    const user = await getSessionUser(request);
+    if (!user) return notSignedInResponse();
 
-    if (!userId) {
-      return NextResponse.json(
-        { error: 'User ID is required' },
-        { status: 400 }
-      );
-    }
+    const { referralCode } = await request.json();
 
     if (!referralCode) {
       return NextResponse.json(
@@ -45,15 +39,13 @@ export async function POST(request: NextRequest) {
     }
 
     // Process the referral
-    const success = await setUserReferrer(userId, referralCode);
+    const success = await setUserReferrer(user.id, referralCode);
 
     if (success) {
       // Send notification to referrer (in background, don't block response)
       (async () => {
         try {
-          // Get the referee's username
-          const referee = await getUserById(userId);
-          const refereeUsername = referee?.username || 'A new user';
+          const refereeUsername = user.username || 'A new user';
           
           if (referrer.wallet_address) {
             console.log(`[Notifications] Sending referral signup notification to ${referrer.username}`);

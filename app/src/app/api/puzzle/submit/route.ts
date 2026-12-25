@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getOrCreateDailyPuzzle, getOrCreateUser, getUserEntry, markEntryAsWon, getTodayStats, calculateTaxBreakdown, updateUser, getUserReferrer, getUserById } from '@/lib/db';
+import { getOrCreateDailyPuzzle, getUserEntry, markEntryAsWon, getTodayStats, calculateTaxBreakdown, updateUser, getUserReferrer, getUserById } from '@/lib/db';
+import { getSessionUser, notSignedInResponse } from '@/lib/auth';
 import { getTodayDate } from '@/lib/supabase';
 import { applyVariantMapping } from '@/lib/variant';
 import { 
@@ -12,10 +13,10 @@ import {
 /**
  * POST /api/puzzle/submit
  * 
- * Validates and submits a user's puzzle solution.
+ * Validates and submits the signed-in user's puzzle solution.
  * 
  * Body:
- * - userId: User's unique identifier (World ID nullifier hash)
+ * - puzzleDate: Date of the puzzle being played (optional, defaults to today)
  * - solution: 9x9 grid of the user's solution
  * - solveTimeSeconds: Time taken to solve (optional)
  * 
@@ -26,17 +27,13 @@ import {
  */
 export async function POST(request: NextRequest) {
   try {
+    const user = await getSessionUser(request);
+    if (!user) return notSignedInResponse();
+
     const body = await request.json();
-    const { userId: worldIdHash, solution, solveTimeSeconds } = body;
+    const { puzzleDate, solution, solveTimeSeconds } = body;
 
     // Validate request
-    if (!worldIdHash) {
-      return NextResponse.json(
-        { error: 'Missing userId' },
-        { status: 400 }
-      );
-    }
-
     if (!solution || !Array.isArray(solution)) {
       return NextResponse.json(
         { error: 'Missing or invalid solution' },
@@ -46,8 +43,13 @@ export async function POST(request: NextRequest) {
 
     const today = getTodayDate();
 
-    // Get user and their entry
-    const user = await getOrCreateUser(worldIdHash);
+    if (puzzleDate && puzzleDate !== today) {
+      return NextResponse.json(
+        { error: "This day's puzzle has ended", code: 'puzzle_expired' },
+        { status: 409 }
+      );
+    }
+
     const entry = await getUserEntry(user.id, today);
 
     if (!entry) {
@@ -64,6 +66,18 @@ export async function POST(request: NextRequest) {
         message: 'You already solved this puzzle!',
         alreadySolved: true,
       });
+    }
+
+    if (entry.game_locked) {
+      return NextResponse.json(
+        {
+          error: 'Game is locked due to too many mistakes. Purchase an extra life to continue.',
+          code: 'game_locked',
+          mistakesCount: entry.mistakes_count,
+          maxMistakes: entry.max_mistakes,
+        },
+        { status: 403 }
+      );
     }
 
     // Get today's puzzle and validate solution
@@ -84,11 +98,17 @@ export async function POST(request: NextRequest) {
 
     if (result.correct) {
       // Mark entry as won
-      await markEntryAsWon(entry.id, solveTimeSeconds || 0);
+      const wonEntry = await markEntryAsWon(entry.id, solveTimeSeconds || 0);
+      if (!wonEntry) {
+        return NextResponse.json(
+          { error: 'Your solution could not be saved. Please submit again.' },
+          { status: 500 }
+        );
+      }
       
       // Get current stats for prize estimate (including this new winner)
       const stats = await getTodayStats(today);
-      const estimatedWinners = stats.winners + 1;
+      const estimatedWinners = stats.winners;
       
       // Calculate tax breakdown with the updated winner count
       const taxBreakdown = calculateTaxBreakdown(stats.players, estimatedWinners);
