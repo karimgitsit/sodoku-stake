@@ -16,12 +16,12 @@ const DEV_WALLET = '0xdead00000000000000000000000000000000dead';
 /**
  * POST /api/auth/verify
  *
- * Body: { address, message, signature } from MiniKit.walletAuth.
+ * Body: { address, message, signature } from MiniKit.walletAuth, plus the previousUserId saved on the device, if any.
  * `next dev` also accepts { dev: true }, so the app can be played outside World App.
  */
 export async function POST(request: NextRequest) {
   try {
-    const { address, message, signature, dev } = await request.json();
+    const { address, message, signature, previousUserId, dev } = await request.json();
     let wallet: string;
 
     if (process.env.NODE_ENV === 'development' && dev === true) {
@@ -49,7 +49,7 @@ export async function POST(request: NextRequest) {
       wallet = address;
     }
 
-    const user = await getUserForWallet(wallet);
+    const user = await getUserForWallet(wallet, previousUserId);
     const response = NextResponse.json({ user: toPublicUser(user) });
     response.cookies.set(
       SESSION_COOKIE,

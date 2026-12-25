@@ -15,6 +15,7 @@
 
 import { MiniKit } from '@worldcoin/minikit-js';
 import { Tokens, tokenToDecimals } from '@worldcoin/minikit-js/commands';
+import { getPersistedUserId } from '@/store/gameStore';
 
 // =============================================================================
 // CONSTANTS
@@ -213,7 +214,12 @@ async function signIn(): Promise<SignedInUser> {
     SIGN_IN_TIMEOUT_MS,
     'World App did not respond. Please try again.'
   );
-  return verifySignIn({ address: data.address, message: data.message, signature: data.signature });
+  return verifySignIn({
+    address: data.address,
+    message: data.message,
+    signature: data.signature,
+    previousUserId: getPersistedUserId(),
+  });
 }
 
 async function verifySignIn(body: object): Promise<SignedInUser> {

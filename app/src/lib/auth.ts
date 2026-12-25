@@ -99,7 +99,7 @@ export async function verifyWalletSignature(
   }
 }
 
-export async function getUserForWallet(address: string): Promise<User> {
+export async function getUserForWallet(address: string, previousUserId?: unknown): Promise<User> {
   if (!WALLET_ADDRESS.test(address)) {
     throw new Error('Invalid wallet address');
   }
@@ -119,6 +119,18 @@ export async function getUserForWallet(address: string): Promise<User> {
       throw new Error(`Wallet lookup failed: ${error.message}`);
     }
     if (data.length > 0) return data[0] as User;
+
+    // Players whose wallet was never saved are recognised by the World ID hash the old app kept on their phone.
+    if (typeof previousUserId === 'string' && previousUserId) {
+      const { data: linked, error: linkError } = await db
+        .from('users')
+        .update({ wallet_address: address.toLowerCase(), updated_at: new Date().toISOString() })
+        .eq('world_id_hash', previousUserId)
+        .is('wallet_address', null)
+        .select('*');
+      if (linkError) throw new Error(`Linking the wallet failed: ${linkError.message}`);
+      if (linked.length > 0) return linked[0] as User;
+    }
   } else if (process.env.NODE_ENV !== 'development') {
     throw new Error('Database is not configured');
   }
