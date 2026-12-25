@@ -733,7 +733,7 @@ export interface TaxCalculation {
 }
 
 const ENTRY_FEE = 1.00;
-const MIN_PRIZE_POOL = 10.00;
+const EXTRA_LIFE_FEE = 0.25;
 
 /**
  * Calculates the appropriate tax rate based on player/winner counts.
@@ -779,21 +779,15 @@ export function calculateDynamicTaxRate(totalPlayers: number, numWinners: number
 
 /**
  * Calculates the full tax breakdown for a given player/winner count.
- * Includes minimum prize pool guarantee ($10).
+ * Must follow the same rules as the payout in api/cron/distribute, so players are shown what will be paid.
  */
-export function calculateTaxBreakdown(totalPlayers: number, numWinners: number): TaxCalculation {
-  const totalEntryPool = totalPlayers * ENTRY_FEE;
+export function calculateTaxBreakdown(totalPlayers: number, numWinners: number, extraLives: number): TaxCalculation {
+  const totalPool = totalPlayers * ENTRY_FEE + extraLives * EXTRA_LIFE_FEE;
   const taxRate = calculateDynamicTaxRate(totalPlayers, numWinners);
   
   const taxDecimal = taxRate / 100;
-  const taxAmount = totalEntryPool * taxDecimal;
-  let prizePool = totalEntryPool * (1 - taxDecimal);
-
-  // Apply minimum prize pool guarantee ($10)
-  // Platform subsidizes if needed
-  if (prizePool < MIN_PRIZE_POOL && totalPlayers > 0) {
-    prizePool = Math.min(MIN_PRIZE_POOL, totalEntryPool); // Can't subsidize more than total pool
-  }
+  const taxAmount = totalPool * taxDecimal;
+  const prizePool = totalPool * (1 - taxDecimal);
 
   const prizePerWinner = numWinners > 0 ? prizePool / numWinners : 0;
   const winnerProfit = prizePerWinner - ENTRY_FEE;
@@ -814,6 +808,7 @@ export function calculateTaxBreakdown(totalPlayers: number, numWinners: number):
 export async function getTodayStats(date: string = getTodayDate()): Promise<{
   players: number;
   winners: number;
+  extraLives: number;
   pool: number;
   successRate: number;
   taxRate: TaxRate;
@@ -826,7 +821,8 @@ export async function getTodayStats(date: string = getTodayDate()): Promise<{
     return { 
       players: 0, 
       winners: 0, 
-      pool: 10.00, // Minimum guaranteed pool
+      extraLives: 0,
+      pool: 0,
       successRate: 0,
       taxRate: 20,
       prizePerWinner: 0,
@@ -847,11 +843,22 @@ export async function getTodayStats(date: string = getTodayDate()): Promise<{
     .eq('puzzle_date', date)
     .eq('status', 'won');
   
+  const { data: extraLifeEntries, error: extraLivesError } = await db
+    .from('game_entries')
+    .select('extra_lives_purchased')
+    .eq('puzzle_date', date)
+    .gt('extra_lives_purchased', 0);
+  if (extraLivesError) console.error('[DB] Error reading extra lives, so the pool is shown without them:', extraLivesError);
+  
   const players = totalPlayers || 0;
   const winnerCount = winners || 0;
+  const extraLives = (extraLifeEntries || []).reduce(
+    (sum: number, e: { extra_lives_purchased: number }) => sum + e.extra_lives_purchased,
+    0
+  );
   
   // Use dynamic tax calculation
-  const taxBreakdown = calculateTaxBreakdown(players, winnerCount);
+  const taxBreakdown = calculateTaxBreakdown(players, winnerCount, extraLives);
   
   // Success rate = percentage of players who DIDN'T solve (losers)
   const successRate = players > 0 ? Math.round((1 - winnerCount / players) * 100) : 0;
@@ -859,6 +866,7 @@ export async function getTodayStats(date: string = getTodayDate()): Promise<{
   return { 
     players, 
     winners: winnerCount, 
+    extraLives,
     pool: taxBreakdown.prizePool, 
     successRate,
     taxRate: taxBreakdown.taxRate,

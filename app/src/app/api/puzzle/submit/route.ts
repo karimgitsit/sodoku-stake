@@ -111,7 +111,7 @@ export async function POST(request: NextRequest) {
       const estimatedWinners = stats.winners;
       
       // Calculate tax breakdown with the updated winner count
-      const taxBreakdown = calculateTaxBreakdown(stats.players, estimatedWinners);
+      const taxBreakdown = calculateTaxBreakdown(stats.players, estimatedWinners, stats.extraLives);
       
       // ===========================================================================
       // UPDATE USER STATS (synchronous - must complete before response)
