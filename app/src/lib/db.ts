@@ -449,6 +449,34 @@ export async function getUserEntry(userId: string, puzzleDate: string): Promise<
   return data as GameEntry | null;
 }
 
+export async function getUserEntryByTransaction(
+  userId: string,
+  transactionHash: string
+): Promise<GameEntry | null> {
+  const supabase = getDb();
+
+  if (!supabase) {
+    for (const entry of memoryCache.entries.values()) {
+      if (entry.user_id === userId && entry.transaction_hash === transactionHash) return entry;
+    }
+    return null;
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const db = supabase as any;
+  const { data, error } = await db
+    .from('game_entries')
+    .select('*')
+    .eq('user_id', userId)
+    .eq('transaction_hash', transactionHash)
+    .limit(1)
+    .maybeSingle();
+
+  if (error) throw new Error(`Failed to read game entry: ${error.message}`);
+
+  return data as GameEntry | null;
+}
+
 export async function markEntryAsWon(entryId: string, solveTimeSeconds: number): Promise<GameEntry | null> {
   const supabase = getDb();
   

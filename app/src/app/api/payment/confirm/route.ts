@@ -4,6 +4,7 @@ import {
   createGameEntry,
   generateVariantSeed,
   getUserEntry,
+  getUserEntryByTransaction,
   recordReveal,
   getUserReferrer,
   recordReferralEarning,
@@ -15,6 +16,7 @@ import {
   getCompletedPaymentByTransactionId,
   settlePaymentReference,
 } from '@/lib/db';
+import { getTodayDate } from '@/lib/supabase';
 import type { PaymentReferenceRow, User } from '@/types/database';
 
 /**
@@ -273,14 +275,23 @@ async function recordCommission(
 }
 
 async function handleEntryPayment(paymentRef: PaymentReferenceRow, transactionId: string) {
-  const { puzzle_date: puzzleDate } = paymentRef;
-
   const user = await getPayingUser(paymentRef);
 
+  // Looked up by transaction first, so repeating an old payment can't buy another day.
   // If an entry already exists for this user + day, return it instead of
   // erroring out. The on-chain transfer has already happened, so erroring here
   // is exactly the "paid but can't play" failure mode we're fixing.
-  let entry = await getUserEntry(user.id, puzzleDate);
+  let entry =
+    (await getUserEntryByTransaction(user.id, transactionId)) ??
+    (await getUserEntry(user.id, paymentRef.puzzle_date));
+  let puzzleDate = entry?.puzzle_date ?? paymentRef.puzzle_date;
+
+  // A payment confirmed after midnight UTC buys the new puzzle, because the old one can't be played.
+  if (!entry && puzzleDate !== getTodayDate()) {
+    puzzleDate = getTodayDate();
+    entry = await getUserEntry(user.id, puzzleDate);
+  }
+
   const { puzzle, difficulty, puzzleId } = await getOrCreateDailyPuzzle(puzzleDate);
   const { applyVariantMapping } = await import('@/lib/variant');
   const variantPuzzle = applyVariantMapping(puzzle, user.id, puzzleDate);
