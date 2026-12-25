@@ -271,7 +271,7 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   const { data: unfinished, error: unfinishedError } = await supabase
     .from('game_entries')
     .select(ENTRY_COLUMNS)
-    .eq('status', 'won')
+    .or('status.eq.won,prize_transaction_hash.not.is.null')
     .is('prize_amount', null)
     .gte('puzzle_date', lookbackStart.toISOString().split('T')[0])
     .lt('puzzle_date', puzzleDate)
@@ -281,11 +281,23 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
     throw new Error(`Database error: ${unfinishedError.message}`);
   }
 
-  const earlierWinners = (unfinished as unknown as EntryWithUser[]).filter(
-    e => isClaimed(e) || (!e.prize_transaction_hash && ethers.isAddress(e.users.wallet_address))
+  const earlierEntries = unfinished as unknown as EntryWithUser[];
+  const earlierWinners = earlierEntries.filter(
+    e => e.status === 'won' && (isClaimed(e) || ethers.isAddress(e.users.wallet_address))
   );
+  const earlierInsurance = earlierEntries.filter(e => e.status !== 'won' && isClaimed(e));
+
+  // Each day's entry fees belong to that day, so fees already paid for later puzzles are left alone.
+  const countEntries = async (query: PromiseLike<{ count: number | null; error: { message: string } | null }>) => {
+    const { count, error: countError } = await query;
+    if (countError || count === null) throw new Error(`Database error: ${countError?.message ?? 'no count'}`);
+    return count;
+  };
+  const laterFees = toUnits(ENTRY_FEE * await countEntries(
+    supabase.from('game_entries').select('id', { count: 'exact', head: true }).gt('puzzle_date', puzzleDate)
+  ));
   
-  if ((!entries || entries.length === 0) && earlierWinners.length === 0) {
+  if ((!entries || entries.length === 0) && earlierWinners.length === 0 && earlierInsurance.length === 0) {
     return {
       success: true,
       puzzleDate,
@@ -319,6 +331,7 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
       .update({ prize_transaction_hash: hash, refund_amount: toUSDC(amount) })
       .eq('id', entry.id)
       .is('prize_transaction_hash', null)
+      .is('prize_amount', null)
       .select('id');
 
     if (claimError || data?.length !== 1) {
@@ -370,7 +383,9 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   };
 
   const recordWinnerPaid = async (winner: EntryWithUser, hash: string, amountUSDC: number) => {
+    let attempts = 0;
     const finalised = await withRetry(async () => {
+      attempts++;
       const { data, error: updateError } = await supabase
         .from('game_entries')
         .update({ prize_amount: amountUSDC, refund_amount: null })
@@ -379,7 +394,8 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
         .is('prize_amount', null)
         .select('id');
       if (updateError) throw new Error(`paid in ${hash} but not recorded: ${updateError.message}`);
-      return data.length === 1;
+      // On a retry, no match means the first attempt was saved and only its reply was lost.
+      return data.length === 1 || attempts > 1;
     });
     // An overlapping run recorded it, and does the rest too.
     if (!finalised) return;
@@ -441,7 +457,7 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   };
 
   // Resolve transfers an earlier run claimed but didn't record.
-  const claims = [...earlierWinners, ...typedEntries].filter(isClaimed);
+  const claims = [...earlierWinners, ...earlierInsurance, ...typedEntries].filter(isClaimed);
   const settlements = await Promise.all(claims.map(e => settleTransaction(provider, e.prize_transaction_hash!)));
 
   // Recorded one by one: the same user can have claims on two dates, and both add to total_earnings.
@@ -485,7 +501,7 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
 
   // Winners of earlier dates come first, oldest date first, each owed what their date paid.
   const debts: { winner: EntryWithUser; units: bigint }[] = [];
-  const unknownDates: string[] = [];
+  let unknownFees = ZERO;
   for (const date of new Set(earlierWinners.map(e => e.puzzle_date))) {
     const ofDate = earlierWinners.filter(e => e.puzzle_date === date);
     const owed = ofDate.filter(e => e.prize_amount === null);
@@ -507,12 +523,21 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
       ? await prizePaid(paidOnDate)
       : toUnits(Math.max(...owed.map(e => e.refund_amount ?? 0)));
     if (units > ZERO) debts.push(...owed.map(winner => ({ winner, units })));
-    else unknownDates.push(date);
+    else {
+      // Its prizes were never worked out, so that date's fees are held back until someone decides.
+      unknownFees += toUnits(ENTRY_FEE * await countEntries(
+        supabase.from('game_entries').select('id', { count: 'exact', head: true }).eq('puzzle_date', date)
+      ));
+      recovery.failed += owed.length;
+      console.error(`[Distribute] 🔎 MANUAL REVIEW: ${owed.length} winner(s) on ${date} have no recorded prize. Check on chain that they were not paid, then set refund_amount on each to the prize owed, or prize_amount to 0 to write it off.`);
+    }
   }
 
   const total = (list: typeof debts) => list.reduce((sum, d) => sum + d.units, ZERO);
   const claimedDebts = debts.filter(d => isClaimed(d.winner));
   let reserved = total(debts);
+  // Fees of a date that has already paid out are gone from the wallet, so there is nothing left to protect.
+  const todaysFees = typedEntries.some(e => e.prize_transaction_hash) ? ZERO : toUnits(ENTRY_FEE * typedEntries.length);
 
   for (const { winner, units } of debts.filter(d => !claimedDebts.includes(d))) {
     const label = `$${toUSDC(units)} owed to ${winner.id} since ${winner.puzzle_date}`;
@@ -521,7 +546,7 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
         throw new Error('MANUAL REVIEW: no amount was recorded, so it may already have been sent. Check the wallet on chain, then set refund_amount to pay it or prize_amount to write it off');
       }
       if (halted) throw new Error('sending has stopped for this run');
-      if (units > walletBalance - total(claimedDebts)) throw new Error('not covered by the balance');
+      if (units > walletBalance - total(claimedDebts) - laterFees - todaysFees) throw new Error('not covered by what earlier dates left in the wallet');
       const hash = await sendTransfer(winner.users.wallet_address!, units, winner);
       reserved -= units;
       winner.prize_amount = toUSDC(units);
@@ -535,10 +560,6 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   }
   const recoveredUSDC = earlierWinners.reduce((sum, e) => sum + (e.prize_amount ?? 0), 0);
 
-  if (unknownDates.length > 0) {
-    throw new Error(`Unpaid winners on ${unknownDates.join(', ')} with no known prize amount, so ${puzzleDate} was not paid. Check on chain that they were not paid, then set refund_amount on each to the prize owed, or prize_amount to 0 to write it off, and re-run.`);
-  }
-
   if (typedEntries.length === 0) {
     return {
       success: true,
@@ -548,14 +569,15 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
     };
   }
 
-  if (reserved > ZERO && reserved >= walletBalance) {
-    throw new Error(`Winners of earlier dates are still owed $${toUSDC(reserved)} but the wallet holds $${toUSDC(walletBalance)}, so ${puzzleDate} was not paid`);
-  }
-
-  const balance = walletBalance - reserved;
+  const smaller = (a: bigint, b: bigint) => (a < b ? a : b);
+  const orZero = (units: bigint) => (units > ZERO ? units : ZERO);
+  const owedEarlier = reserved + unknownFees;
+  // What earlier dates are owed comes out of what they left behind, never out of today's own fees.
+  const heldBack = smaller(owedEarlier, orZero(walletBalance - laterFees - todaysFees));
+  const balance = orZero(walletBalance - laterFees - heldBack);
   const balanceUSDC = toUSDC(balance);
   
-  console.log(`[Distribute] Prize pool balance: $${balanceUSDC.toFixed(2)} USDC ($${toUSDC(reserved).toFixed(2)} reserved for earlier dates)`);
+  console.log(`[Distribute] Prize pool balance: $${balanceUSDC.toFixed(2)} USDC ($${toUSDC(heldBack).toFixed(2)} held for earlier dates, $${toUSDC(laterFees).toFixed(2)} for later ones)`);
   
   // Count winners (status === 'won'). winnerCount is the total for prize math;
   // winnersToPay is the subset still needing payout, so re-runs don't double-pay.
@@ -563,7 +585,7 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   const wonEntries = typedEntries.filter(e => e.status === 'won');
   const nonWinners = typedEntries.filter(e => e.status !== 'won');
   const winnerCount = wonEntries.length;
-  const winnersToPay = wonEntries.filter(e => !e.prize_transaction_hash);
+  const winnersToPay = wonEntries.filter(e => !e.prize_transaction_hash && e.prize_amount === null);
   const unresolvedWinners = wonEntries.filter(isClaimed);
   const paidWinners = wonEntries.filter(e => e.prize_transaction_hash && !isClaimed(e));
   const alreadyPaidWinners = paidWinners.length;
@@ -712,9 +734,9 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   // payout wallet before that's resolved.
   console.log(`[Distribute] Checking remaining balance for sweep...`);
   let remainingBalance: bigint = await withRetry(() => usdc.balanceOf(wallet.address));
-  if (reserved > ZERO) {
-    // The node may still report a balance from before the last transfers, which would let the sweep eat into the reserve.
-    remainingBalance = (remainingBalance < walletBalance ? remainingBalance : walletBalance) - reserved;
+  if (owedEarlier + laterFees > ZERO) {
+    // The node may still report a balance from before the last transfers, which would let the sweep eat into money that is owed.
+    remainingBalance = orZero(smaller(remainingBalance, walletBalance) - owedEarlier - laterFees);
   }
   const remainingUSDC = toUSDC(remainingBalance);
   console.log(`[Distribute] Remaining balance: $${remainingUSDC.toFixed(2)}`);
