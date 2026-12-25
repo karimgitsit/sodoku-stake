@@ -539,7 +539,7 @@ async function updateMistakeCounters(
 ): Promise<MistakeResult> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const db = getDb() as any;
-  const columns = 'mistakes_count, max_mistakes, extra_lives_purchased';
+  const columns = 'mistakes_count, max_mistakes, extra_lives_purchased, updated_at';
 
   for (let attempt = 0; attempt < COUNTER_UPDATE_ATTEMPTS; attempt++) {
     const { data: row, error: readError } = await db
@@ -560,14 +560,15 @@ async function updateMistakeCounters(
     });
     const gameLocked = next.mistakes_count >= next.max_mistakes;
 
-    let update = db
+    // updated_at doubles as the row's version, so it must change on every write
+    const updatedAt = new Date(Math.max(Date.now(), Date.parse(row.updated_at) + 1 || 0)).toISOString();
+    const update = db
       .from('game_entries')
-      .update({ ...next, game_locked: gameLocked, updated_at: new Date().toISOString() })
+      .update({ ...next, game_locked: gameLocked, updated_at: updatedAt })
       .eq('id', entryId);
-    for (const column of ['mistakes_count', 'max_mistakes']) {
-      update = row[column] === null ? update.is(column, null) : update.eq(column, row[column]);
-    }
-    const { data: updatedRows, error: updateError } = await update.select('id');
+    const { data: updatedRows, error: updateError } = await (
+      row.updated_at === null ? update.is('updated_at', null) : update.eq('updated_at', row.updated_at)
+    ).select('id');
 
     if (updateError) {
       console.error('[DB] Error updating mistake counters:', updateError);
@@ -582,28 +583,10 @@ async function updateMistakeCounters(
 }
 
 /**
- * True if the game is still unlocked. Writes to the row, so it waits its turn behind mistakes being recorded.
+ * Record a guess and return the updated state, or null if the game was already locked.
+ * Right guesses are recorded too, so guesses sent all at once are answered one at a time.
  */
-export async function confirmUnlocked(entryId: string): Promise<boolean> {
-  const supabase = getDb();
-  if (!supabase) return !memoryCache.entries.get(entryId)?.game_locked;
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const db = supabase as any;
-  const { data, error } = await db
-    .from('game_entries')
-    .update({ updated_at: new Date().toISOString() })
-    .eq('id', entryId)
-    .not('game_locked', 'is', true)
-    .select('id');
-  if (error) throw new Error(`Failed to check game lock: ${error.message}`);
-  return data.length > 0;
-}
-
-/**
- * Record a mistake for a game entry and return the updated state, or null if the game was already locked.
- */
-export async function recordMistake(entryId: string): Promise<MistakeResult | null> {
+export async function recordGuess(entryId: string, isCorrect: boolean): Promise<MistakeResult | null> {
   const supabase = getDb();
   
   if (!supabase) {
@@ -614,8 +597,7 @@ export async function recordMistake(entryId: string): Promise<MistakeResult | nu
     }
     if (entry.game_locked) return null;
     
-    // Increment mistakes
-    entry.mistakes_count = (entry.mistakes_count || 0) + 1;
+    entry.mistakes_count = (entry.mistakes_count || 0) + (isCorrect ? 0 : 1);
     entry.max_mistakes = entry.max_mistakes || 3;
     entry.game_locked = entry.mistakes_count >= entry.max_mistakes;
     entry.updated_at = new Date().toISOString();
@@ -631,7 +613,7 @@ export async function recordMistake(entryId: string): Promise<MistakeResult | nu
   let alreadyLocked = false;
   const result = await updateMistakeCounters(entryId, current => {
     alreadyLocked = current.mistakes_count >= current.max_mistakes;
-    return alreadyLocked ? current : { ...current, mistakes_count: current.mistakes_count + 1 };
+    return alreadyLocked || isCorrect ? current : { ...current, mistakes_count: current.mistakes_count + 1 };
   });
   return alreadyLocked ? null : result;
 }

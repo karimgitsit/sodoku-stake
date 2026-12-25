@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { confirmUnlocked, getOrCreateDailyPuzzle, getUserEntry, recordMistake } from '@/lib/db';
+import { getOrCreateDailyPuzzle, getUserEntry, recordGuess } from '@/lib/db';
 import type { GameEntry } from '@/types/database';
 import { getSessionUser, notSignedInResponse } from '@/lib/auth';
 import { getTodayDate } from '@/lib/supabase';
@@ -102,10 +102,10 @@ export async function POST(request: NextRequest) {
     // Check if the value is correct
     const isCorrect = value === expectedValue;
 
-    if (isCorrect) {
-      // Guesses sent all at once would otherwise keep getting answers after the game locks
-      if (!(await confirmUnlocked(entry.id))) return lockedResponse(entry);
+    const guess = await recordGuess(entry.id, isCorrect);
+    if (!guess) return lockedResponse(entry);
 
+    if (isCorrect) {
       // Value is correct - no mistake recorded
       return NextResponse.json({
         correct: true,
@@ -116,16 +116,12 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    // Value is incorrect - record the mistake
-    const mistakeResult = await recordMistake(entry.id);
-    if (!mistakeResult) return lockedResponse(entry);
-    
     // Calculate remaining chances
-    const chancesLeft = mistakeResult.maxMistakes - mistakeResult.mistakesCount;
+    const chancesLeft = guess.maxMistakes - guess.mistakesCount;
     
     // Determine the appropriate message
     let message: string;
-    if (mistakeResult.gameLocked) {
+    if (guess.gameLocked) {
       message = "Oh no! You've made too many mistakes and cannot continue. Purchase an extra life to keep playing!";
     } else if (chancesLeft === 1) {
       // On last life - show warning
@@ -134,14 +130,14 @@ export async function POST(request: NextRequest) {
       message = `Incorrect! You have ${chancesLeft} chances left.`;
     }
 
-    console.log(`[Validate] User ${user.id.substring(0, 16)}... made mistake ${mistakeResult.mistakesCount}/${mistakeResult.maxMistakes} at [${row},${col}], ${chancesLeft} chances left`);
+    console.log(`[Validate] User ${user.id.substring(0, 16)}... made mistake ${guess.mistakesCount}/${guess.maxMistakes} at [${row},${col}], ${chancesLeft} chances left`);
 
     return NextResponse.json({
       correct: false,
       message,
-      mistakesCount: mistakeResult.mistakesCount,
-      maxMistakes: mistakeResult.maxMistakes,
-      gameLocked: mistakeResult.gameLocked,
+      mistakesCount: guess.mistakesCount,
+      maxMistakes: guess.maxMistakes,
+      gameLocked: guess.gameLocked,
     });
 
   } catch (error) {
