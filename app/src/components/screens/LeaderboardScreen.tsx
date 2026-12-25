@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback } from 'react';
 
-type LeaderboardTab = 'fastest' | 'weekly' | 'alltime' | 'streaks' | 'referrals';
+type LeaderboardTab = 'fastest' | 'weekly' | 'alltime' | 'streaks';
 
 interface LeaderboardEntry {
   rank: number;
@@ -76,7 +76,6 @@ export function LeaderboardScreen() {
       case 'weekly': return { emoji: '📅', label: 'Week' };
       case 'alltime': return { emoji: '💰', label: 'All' };
       case 'streaks': return { emoji: '🔥', label: 'Streaks' };
-      case 'referrals': return { emoji: '🎁', label: 'Referrals' };
     }
   };
 
@@ -86,7 +85,6 @@ export function LeaderboardScreen() {
       case 'weekly': return 'No winners this week yet. Start playing to appear here!';
       case 'alltime': return 'No players yet. Be the first to win!';
       case 'streaks': return 'No active streaks. Play daily to build your streak!';
-      case 'referrals': return 'No referral earnings yet. Share your code to earn!';
     }
   };
 
@@ -98,9 +96,9 @@ export function LeaderboardScreen() {
         <p className="text-sm text-muted">See how you stack up</p>
       </div>
 
-      {/* Tabs - 5 categories */}
-      <div className="grid grid-cols-5 gap-1 bg-secondary rounded-xl p-1 mb-4">
-        {(['fastest', 'weekly', 'alltime', 'streaks', 'referrals'] as LeaderboardTab[]).map((tab) => {
+      {/* Tabs - 4 categories */}
+      <div className="grid grid-cols-4 gap-1 bg-secondary rounded-xl p-1 mb-4">
+        {(['fastest', 'weekly', 'alltime', 'streaks'] as LeaderboardTab[]).map((tab) => {
           const { emoji, label } = getTabLabel(tab);
           return (
             <button
@@ -209,17 +207,6 @@ export function LeaderboardScreen() {
         </div>
       )}
 
-      {/* Referral CTA when viewing referrals tab */}
-      {activeTab === 'referrals' && (
-        <div className="mt-3 bg-gradient-to-r from-primary/20 to-purple-600/20 border border-primary/30 rounded-xl p-3 text-center">
-          <p className="text-sm">
-            <span className="font-semibold">Earn 10% lifetime</span> on all referral activity!
-          </p>
-          <p className="text-xs text-muted mt-1">
-            Go to your Profile to get your invite link 🔗
-          </p>
-        </div>
-      )}
     </div>
   );
 }
