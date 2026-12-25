@@ -7,9 +7,6 @@
  * Should run daily at 00:00 UTC via Vercel cron.
  * 
  * Security: Requires CRON_SECRET header to prevent unauthorized access.
- * 
- * Note: For complex distributions with many winners, consider running
- * the script manually: `npx tsx scripts/distribute-prizes.ts`
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -47,6 +44,10 @@ const RECEIPT_POLL_MS = 1_000;
 // Leaves room to wait for the receipt and write the result before the function is killed.
 const LAST_BROADCAST_MS = maxDuration * 1000 - SETTLE_TIMEOUT_MS - 15_000;
 
+// How far back to look for winners an earlier run left unpaid.
+const LOOKBACK_DAYS = 7;
+const ENTRY_COLUMNS = 'id, status, user_id, puzzle_date, prize_amount, refund_amount, prize_transaction_hash, streak_insurance_applied, users!inner(username, wallet_address, current_streak, has_streak_insurance, referred_by)';
+
 // Notification API
 const NOTIFICATION_API_URL = 'https://developer.worldcoin.org/api/v2/minikit/send-notification';
 
@@ -58,6 +59,7 @@ interface EntryWithUser {
   id: string;
   status: 'in_progress' | 'won' | 'lost';
   user_id: string;
+  puzzle_date: string;
   prize_amount: number | null;
   refund_amount: number | null;
   prize_transaction_hash: string | null;
@@ -187,12 +189,16 @@ async function settleTransaction(
 }
 
 /** Exact USDC moved by a transaction; the DB columns only keep cents. */
-function transferredUSDC(receipt: ethers.TransactionReceipt | null | undefined): number | null {
+function transferredUnits(receipt: ethers.TransactionReceipt | null | undefined): bigint | null {
   const log = receipt?.logs.find(
     l => l.address.toLowerCase() === USDC_ADDRESS.toLowerCase() && l.topics[0] === TRANSFER_TOPIC
   );
-  return log ? Number(ethers.formatUnits(log.data, 6)) : null;
+  return log ? BigInt(log.data) : null;
 }
+
+const ZERO = BigInt(0);
+const toUnits = (usdc: number) => ethers.parseUnits(usdc.toFixed(6), 6);
+const toUSDC = (units: bigint) => Number(ethers.formatUnits(units, 6));
 
 async function sendPrizeNotification(
   walletAddress: string,
@@ -249,14 +255,37 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   // Get all entries for the date
   const { data: entries, error } = await supabase
     .from('game_entries')
-    .select('id, status, user_id, prize_amount, refund_amount, prize_transaction_hash, streak_insurance_applied, users!inner(username, wallet_address, current_streak, has_streak_insurance, referred_by)')
+    .select(ENTRY_COLUMNS)
     .eq('puzzle_date', puzzleDate);
   
   if (error) {
     throw new Error(`Database error: ${error.message}`);
   }
+
+  // The hash is saved before broadcast, so a hash alone means "maybe paid"; refund_amount then holds the intended amount.
+  const isClaimed = (e: EntryWithUser) =>
+    !!e.prize_transaction_hash && e.prize_amount === null && !e.streak_insurance_applied;
+
+  const lookbackStart = new Date(`${puzzleDate}T00:00:00Z`);
+  lookbackStart.setUTCDate(lookbackStart.getUTCDate() - LOOKBACK_DAYS);
+  const { data: unfinished, error: unfinishedError } = await supabase
+    .from('game_entries')
+    .select(ENTRY_COLUMNS)
+    .eq('status', 'won')
+    .is('prize_amount', null)
+    .gte('puzzle_date', lookbackStart.toISOString().split('T')[0])
+    .lt('puzzle_date', puzzleDate)
+    .order('puzzle_date');
+
+  if (unfinishedError) {
+    throw new Error(`Database error: ${unfinishedError.message}`);
+  }
+
+  const earlierWinners = (unfinished as unknown as EntryWithUser[]).filter(
+    e => isClaimed(e) || (!e.prize_transaction_hash && ethers.isAddress(e.users.wallet_address))
+  );
   
-  if (!entries || entries.length === 0) {
+  if ((!entries || entries.length === 0) && earlierWinners.length === 0) {
     return {
       success: true,
       puzzleDate,
@@ -265,7 +294,7 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
     };
   }
   
-  const typedEntries = entries as unknown as EntryWithUser[];
+  const typedEntries = (entries ?? []) as unknown as EntryWithUser[];
   
   // Connect to blockchain first to get actual balance
   // Unbatched, so a hung broadcast can't also block the receipt lookups that settle it.
@@ -276,19 +305,18 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   let successfulPayouts = 0;
   let failedPayouts = 0;
   let insurancePayouts = 0;
+  const recovery = { winners: 0, failed: 0 };
 
   // Once set, nothing more is sent in this run.
   let halted = false;
   let nextNonce = 0;
-
-  // The hash is saved before broadcast, so a hash alone means "maybe paid"; refund_amount then holds the intended amount.
-  const isClaimed = (e: EntryWithUser) =>
-    !!e.prize_transaction_hash && e.prize_amount === null && !e.streak_insurance_applied;
+  // Wallet balance as read once claims are resolved, less every transfer confirmed since.
+  let walletBalance = ZERO;
 
   const claimEntry = async (entry: EntryWithUser, hash: string, amount: bigint) => {
     const { data, error: claimError } = await supabase
       .from('game_entries')
-      .update({ prize_transaction_hash: hash, refund_amount: Number(ethers.formatUnits(amount, 6)) })
+      .update({ prize_transaction_hash: hash, refund_amount: toUSDC(amount) })
       .eq('id', entry.id)
       .is('prize_transaction_hash', null)
       .select('id');
@@ -299,11 +327,11 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
     }
   };
 
-  // Only for a transfer that is certain not to have moved money.
+  // Only for a transfer that is certain not to have moved money. refund_amount stays, so a later night knows what is owed.
   const releaseClaim = (entry: EntryWithUser, hash: string) => withRetry(async () => {
     const { error: releaseError } = await supabase
       .from('game_entries')
-      .update({ prize_transaction_hash: null, refund_amount: null })
+      .update({ prize_transaction_hash: null })
       .eq('id', entry.id)
       .eq('prize_transaction_hash', hash);
     if (releaseError) throw new Error(`claim not released: ${releaseError.message}`);
@@ -337,6 +365,7 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
     }
     if (entry && (outcome === 'reverted' || outcome === 'rejected')) await releaseClaim(entry, hash);
     if (outcome !== 'confirmed') throw new Error(`transfer ${hash} (nonce ${nonce}) ${outcome}`);
+    walletBalance -= amount;
     return hash;
   };
 
@@ -402,18 +431,33 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
     });
   };
 
-  // Resolve transfers an earlier run claimed but didn't record.
-  await Promise.all(typedEntries.filter(isClaimed).map(async entry => {
-    const hash = entry.prize_transaction_hash!;
-    try {
-      const { outcome, receipt } = await settleTransaction(provider, hash);
+  // What a date's winners got, read from the chain.
+  const prizePaid = async (paid: EntryWithUser[]): Promise<bigint> => {
+    const reference = paid.reduce((a, b) => ((b.prize_amount ?? 0) > (a.prize_amount ?? 0) ? b : a));
+    const receipt = await withRetry(() => withTimeout(
+      provider.getTransactionReceipt(reference.prize_transaction_hash!), RPC_TIMEOUT_MS, 'receipt'
+    ));
+    return transferredUnits(receipt) ?? toUnits(reference.prize_amount ?? 0);
+  };
 
+  // Resolve transfers an earlier run claimed but didn't record.
+  const claims = [...earlierWinners, ...typedEntries].filter(isClaimed);
+  const settlements = await Promise.all(claims.map(e => settleTransaction(provider, e.prize_transaction_hash!)));
+
+  // Recorded one by one: the same user can have claims on two dates, and both add to total_earnings.
+  for (const [i, entry] of claims.entries()) {
+    const isEarlier = entry.puzzle_date !== puzzleDate;
+    const hash = entry.prize_transaction_hash!;
+    const { outcome, receipt } = settlements[i];
+    try {
       if (outcome === 'confirmed') {
-        const amountUSDC = transferredUSDC(receipt) ?? entry.refund_amount ?? 0;
+        const units = transferredUnits(receipt);
+        const amountUSDC = units === null ? entry.refund_amount ?? 0 : toUSDC(units);
         if (entry.status === 'won') {
           entry.prize_amount = amountUSDC;
           await recordWinnerPaid(entry, hash, amountUSDC);
-          successfulPayouts++;
+          if (isEarlier) recovery.winners++;
+          else successfulPayouts++;
         } else {
           entry.streak_insurance_applied = true;
           await recordInsurancePaid(entry, hash, amountUSDC);
@@ -427,20 +471,91 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
         const inMempool = await withTimeout(provider.getTransaction(hash), RPC_TIMEOUT_MS, 'lookup')
           .then(tx => tx !== null, () => true);
         if (inMempool) halted = true;
-        failedPayouts++;
-        console.error(`[Distribute] 🔎 MANUAL REVIEW: entry ${entry.id} was claimed for $${entry.refund_amount} in ${hash}, which is ${inMempool ? 'unconfirmed' : 'not on chain'}. Not paying again; clear prize_transaction_hash only once that hash can no longer be mined.`);
+        throw new Error(`MANUAL REVIEW: claimed for $${entry.refund_amount}, ${inMempool ? 'unconfirmed' : 'not on chain'}. Not paying again; clear prize_transaction_hash only once that hash can no longer be mined.`);
       }
     } catch (err) {
-      failedPayouts++;
+      if (isEarlier) recovery.failed++;
+      else failedPayouts++;
       console.error(`[Distribute] ❌ Could not resolve ${hash} for entry ${entry.id}:`, err);
     }
-  }));
+  }
 
   // Get actual USDC balance in prize pool wallet
-  const balance = await withRetry(() => usdc.balanceOf(wallet.address));
-  const balanceUSDC = Number(ethers.formatUnits(balance, 6));
+  walletBalance = await withRetry(() => usdc.balanceOf(wallet.address));
+
+  // Winners of earlier dates come first, oldest date first, each owed what their date paid.
+  const debts: { winner: EntryWithUser; units: bigint }[] = [];
+  const unknownDates: string[] = [];
+  for (const date of new Set(earlierWinners.map(e => e.puzzle_date))) {
+    const ofDate = earlierWinners.filter(e => e.puzzle_date === date);
+    const owed = ofDate.filter(e => e.prize_amount === null);
+    if (owed.length === 0) continue;
+
+    const { data: paid, error: paidError } = await supabase
+      .from('game_entries')
+      .select(ENTRY_COLUMNS)
+      .eq('puzzle_date', date)
+      .eq('status', 'won')
+      .gt('prize_amount', 0)
+      .not('prize_transaction_hash', 'is', null)
+      .order('prize_amount', { ascending: false })
+      .limit(1);
+    if (paidError) throw new Error(`Database error: ${paidError.message}`);
+
+    const paidOnDate = [...ofDate.filter(e => e.prize_amount !== null), ...(paid as unknown as EntryWithUser[])];
+    const units = paidOnDate.length > 0
+      ? await prizePaid(paidOnDate)
+      : toUnits(Math.max(...owed.map(e => e.refund_amount ?? 0)));
+    if (units > ZERO) debts.push(...owed.map(winner => ({ winner, units })));
+    else unknownDates.push(date);
+  }
+
+  const total = (list: typeof debts) => list.reduce((sum, d) => sum + d.units, ZERO);
+  const claimedDebts = debts.filter(d => isClaimed(d.winner));
+  let reserved = total(debts);
+
+  for (const { winner, units } of debts.filter(d => !claimedDebts.includes(d))) {
+    const label = `$${toUSDC(units)} owed to ${winner.id} since ${winner.puzzle_date}`;
+    try {
+      if (winner.refund_amount === null) {
+        throw new Error('MANUAL REVIEW: no amount was recorded, so it may already have been sent. Check the wallet on chain, then set refund_amount to pay it or prize_amount to write it off');
+      }
+      if (halted) throw new Error('sending has stopped for this run');
+      if (units > walletBalance - total(claimedDebts)) throw new Error('not covered by the balance');
+      const hash = await sendTransfer(winner.users.wallet_address!, units, winner);
+      reserved -= units;
+      winner.prize_amount = toUSDC(units);
+      await recordWinnerPaid(winner, hash, winner.prize_amount);
+      recovery.winners++;
+      console.log(`[Distribute] ✅ Paid ${label}`);
+    } catch (err) {
+      recovery.failed++;
+      console.error(`[Distribute] ❌ Failed to pay ${label}: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+  const recoveredUSDC = earlierWinners.reduce((sum, e) => sum + (e.prize_amount ?? 0), 0);
+
+  if (unknownDates.length > 0) {
+    throw new Error(`Unpaid winners on ${unknownDates.join(', ')} with no known prize amount, so ${puzzleDate} was not paid. Check on chain that they were not paid, then set refund_amount on each to the prize owed, or prize_amount to 0 to write it off, and re-run.`);
+  }
+
+  if (typedEntries.length === 0) {
+    return {
+      success: true,
+      puzzleDate,
+      stats: { totalPlayers: 0, winners: 0, losers: 0, taxRate: 0, prizePerWinner: 0, totalDistributed: recoveredUSDC, platformRevenue: 0 },
+      payouts: { winners: recovery.winners, insurance: 0, referrals: 0, failed: recovery.failed },
+    };
+  }
+
+  if (reserved > ZERO && reserved >= walletBalance) {
+    throw new Error(`Winners of earlier dates are still owed $${toUSDC(reserved)} but the wallet holds $${toUSDC(walletBalance)}, so ${puzzleDate} was not paid`);
+  }
+
+  const balance = walletBalance - reserved;
+  const balanceUSDC = toUSDC(balance);
   
-  console.log(`[Distribute] Prize pool balance: $${balanceUSDC.toFixed(2)} USDC`);
+  console.log(`[Distribute] Prize pool balance: $${balanceUSDC.toFixed(2)} USDC ($${toUSDC(reserved).toFixed(2)} reserved for earlier dates)`);
   
   // Count winners (status === 'won'). winnerCount is the total for prize math;
   // winnersToPay is the subset still needing payout, so re-runs don't double-pay.
@@ -467,6 +582,7 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   // If balance can't cover full insurance, reduce proportionally
   let actualInsurancePayout = insurancePerPerson;
   let insuranceReserve = totalInsuranceNeeded;
+  let insuranceUnits = toUnits(insurancePerPerson);
   
   if (balanceUSDC < totalInsuranceNeeded) {
     // Not enough for full insurance - pay what we can proportionally
@@ -474,6 +590,7 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
     actualInsurancePayout = insuranceOwedCount > 0 
       ? balanceUSDC / insuranceOwedCount 
       : 0;
+    insuranceUnits = balance / BigInt(insuranceOwedCount);
     console.log(`[Distribute] ⚠️ Insufficient balance for full insurance. Reduced to $${actualInsurancePayout.toFixed(2)} per person`);
   }
   
@@ -496,17 +613,18 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   const platformFee = availableForWinners * platformFeePercent;
   const prizePool = availableForWinners - platformFee;
   let payoutPerWinner = winnerCount > 0 ? prizePool / winnerCount : 0;
+  // Transfers use whole units rounded down: a prize rounded up can leave the last one short.
+  const availableUnits = balance - insuranceUnits * BigInt(insuranceOwedCount);
+  let prizeUnits = winnerCount > 0
+    ? availableUnits * BigInt(Math.round((1 - platformFeePercent) * 100)) / BigInt(100 * winnerCount)
+    : ZERO;
 
   // Winners left over from an earlier run get what the others got, not a share of what's left.
   let coversPrizes = true;
   if (paidWinners.length > 0) {
-    const reference = paidWinners.reduce((a, b) => ((b.prize_amount ?? 0) > (a.prize_amount ?? 0) ? b : a));
-    const receipt = await withRetry(() => withTimeout(
-      provider.getTransactionReceipt(reference.prize_transaction_hash!), RPC_TIMEOUT_MS, 'receipt'
-    ));
-    payoutPerWinner = transferredUSDC(receipt) ?? reference.prize_amount ?? 0;
-    const owed = ethers.parseUnits(payoutPerWinner.toFixed(6), 6) * BigInt(winnersToPay.length + unresolvedWinners.length);
-    coversPrizes = owed <= balance - ethers.parseUnits(insuranceReserve.toFixed(6), 6);
+    prizeUnits = await prizePaid(paidWinners);
+    payoutPerWinner = toUSDC(prizeUnits);
+    coversPrizes = prizeUnits * BigInt(winnersToPay.length + unresolvedWinners.length) <= availableUnits;
   }
   
   console.log(`[Distribute] Players: ${totalPlayers}, Winners: ${winnerCount} (${alreadyPaidWinners} already paid), Tax: ${platformFeePercent * 100}%`);
@@ -519,6 +637,20 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   if (!canPayWinners && winnersToPay.length > 0) {
     console.error(`[Distribute] ❌ payoutPerWinner=$${payoutPerWinner.toFixed(6)} ${coversPrizes ? 'below dust threshold' : 'not covered by the balance'}; ${winnersToPay.length} winner(s) need manual recovery`);
     failedPayouts += winnersToPay.length;
+  }
+
+  // Saved before paying: a later night pays only winners with a recorded amount, even if this run is killed.
+  if (canPayWinners && winnersToPay.length > 0) {
+    await withRetry(async () => {
+      const { error: amountError } = await supabase
+        .from('game_entries')
+        .update({ refund_amount: payoutPerWinner })
+        .eq('puzzle_date', puzzleDate)
+        .eq('status', 'won')
+        .is('prize_amount', null)
+        .is('prize_transaction_hash', null);
+      if (amountError) throw new Error(amountError.message);
+    }).catch(err => console.error(`[Distribute] ⚠️ Amount owed to unpaid winners ($${payoutPerWinner}) not saved:`, err));
   }
 
   // Pay winners
@@ -539,8 +671,7 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
     console.log(`[Distribute] Processing winner ${winner.id.substring(0, 8)}... -> ${walletAddr.substring(0, 10)}...`);
     
     try {
-      const amount = ethers.parseUnits(payoutPerWinner.toFixed(6), 6);
-      const hash = await sendTransfer(walletAddr, amount, winner);
+      const hash = await sendTransfer(walletAddr, prizeUnits, winner);
       await recordWinnerPaid(winner, hash, payoutPerWinner);
       
       successfulPayouts++;
@@ -564,8 +695,7 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
     console.log(`[Distribute] Processing insurance for ${loser.id.substring(0, 8)}...`);
     
     try {
-      const amount = ethers.parseUnits(actualInsurancePayout.toFixed(6), 6);
-      const hash = await sendTransfer(walletAddr, amount, loser);
+      const hash = await sendTransfer(walletAddr, insuranceUnits, loser);
       await recordInsurancePaid(loser, hash, actualInsurancePayout);
       
       insurancePayouts++;
@@ -581,11 +711,15 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   // leftover balance still owes someone, and we shouldn't move it out of the
   // payout wallet before that's resolved.
   console.log(`[Distribute] Checking remaining balance for sweep...`);
-  const remainingBalance = await withRetry(() => usdc.balanceOf(wallet.address));
-  const remainingUSDC = Number(ethers.formatUnits(remainingBalance, 6));
+  let remainingBalance: bigint = await withRetry(() => usdc.balanceOf(wallet.address));
+  if (reserved > ZERO) {
+    // The node may still report a balance from before the last transfers, which would let the sweep eat into the reserve.
+    remainingBalance = (remainingBalance < walletBalance ? remainingBalance : walletBalance) - reserved;
+  }
+  const remainingUSDC = toUSDC(remainingBalance);
   console.log(`[Distribute] Remaining balance: $${remainingUSDC.toFixed(2)}`);
 
-  if (failedPayouts > 0) {
+  if (failedPayouts > 0 || halted) {
     console.error(`[Distribute] ⛔ Skipping sweep — ${failedPayouts} payout(s) failed; leaving $${remainingUSDC.toFixed(2)} in payout wallet for recovery`);
   } else if (remainingUSDC > 0.01) {
     try {
@@ -598,7 +732,7 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
     }
   }
   
-  const totalDistributed = (successfulPayouts * payoutPerWinner) + (insurancePayouts * actualInsurancePayout);
+  const totalDistributed = (successfulPayouts * payoutPerWinner) + (insurancePayouts * actualInsurancePayout) + recoveredUSDC;
   
   return {
     success: true,
@@ -613,10 +747,10 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
       platformRevenue: remainingUSDC,
     },
     payouts: {
-      winners: successfulPayouts,
+      winners: successfulPayouts + recovery.winners,
       insurance: insurancePayouts,
       referrals: 0, // Simplified - referrals handled separately
-      failed: failedPayouts,
+      failed: failedPayouts + recovery.failed,
     },
   };
 }
