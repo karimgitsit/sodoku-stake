@@ -843,11 +843,12 @@ export async function getTodayStats(date: string = getTodayDate()): Promise<{
     .eq('puzzle_date', date)
     .eq('status', 'won');
   
-  const { data: extraLifeEntries } = await db
+  const { data: extraLifeEntries, error: extraLivesError } = await db
     .from('game_entries')
     .select('extra_lives_purchased')
     .eq('puzzle_date', date)
     .gt('extra_lives_purchased', 0);
+  if (extraLivesError) console.error('[DB] Error reading extra lives, so the pool is shown without them:', extraLivesError);
   
   const players = totalPlayers || 0;
   const winnerCount = winners || 0;
