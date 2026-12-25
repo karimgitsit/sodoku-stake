@@ -203,7 +203,7 @@ async function distributePrizes() {
   const typedEntries = entries as unknown as EntryWithUser[];
 
   if (!DRY_RUN && typedEntries.some(e => e.prize_transaction_hash)) {
-    throw new Error(`Payouts for ${puzzleDate} have already started, and this script would pay those players again. Re-run the cron endpoint (/api/cron/distribute) instead.`);
+    throw new Error(`Payouts for ${puzzleDate} have already started, and this script would pay those players again. Use the cron endpoint (/api/cron/distribute) instead: it pays yesterday's winners and any missed in the last few days.`);
   }
   
   // Get all referral codes and their owner IDs for quick lookup
