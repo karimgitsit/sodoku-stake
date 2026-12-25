@@ -1,8 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getOrCreateDailyPuzzle, getUserEntry, recordMistake } from '@/lib/db';
+import { confirmUnlocked, getOrCreateDailyPuzzle, getUserEntry, recordMistake } from '@/lib/db';
+import type { GameEntry } from '@/types/database';
 import { getSessionUser, notSignedInResponse } from '@/lib/auth';
 import { getTodayDate } from '@/lib/supabase';
 import { generateVariantMapping } from '@/lib/variant';
+
+function lockedResponse(entry: GameEntry) {
+  const message = 'Game is locked due to too many mistakes. Purchase an extra life to continue.';
+  return NextResponse.json(
+    {
+      error: message,
+      code: 'game_locked',
+      message,
+      mistakesCount: Math.max(entry.mistakes_count, entry.max_mistakes),
+      maxMistakes: entry.max_mistakes,
+      gameLocked: true,
+    },
+    { status: 403 }
+  );
+}
 
 /**
  * POST /api/puzzle/validate-cell
@@ -73,20 +89,7 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    if (entry.game_locked) {
-      const message = 'Game is locked due to too many mistakes. Purchase an extra life to continue.';
-      return NextResponse.json(
-        {
-          error: message,
-          code: 'game_locked',
-          message,
-          mistakesCount: entry.mistakes_count,
-          maxMistakes: entry.max_mistakes,
-          gameLocked: true,
-        },
-        { status: 403 }
-      );
-    }
+    if (entry.game_locked) return lockedResponse(entry);
 
     // Get today's puzzle solution
     const { solution: baseSolution } = await getOrCreateDailyPuzzle(today);
@@ -100,6 +103,9 @@ export async function POST(request: NextRequest) {
     const isCorrect = value === expectedValue;
 
     if (isCorrect) {
+      // Guesses sent all at once would otherwise keep getting answers after the game locks
+      if (!(await confirmUnlocked(entry.id))) return lockedResponse(entry);
+
       // Value is correct - no mistake recorded
       return NextResponse.json({
         correct: true,
@@ -112,6 +118,7 @@ export async function POST(request: NextRequest) {
 
     // Value is incorrect - record the mistake
     const mistakeResult = await recordMistake(entry.id);
+    if (!mistakeResult) return lockedResponse(entry);
     
     // Calculate remaining chances
     const chancesLeft = mistakeResult.maxMistakes - mistakeResult.mistakesCount;

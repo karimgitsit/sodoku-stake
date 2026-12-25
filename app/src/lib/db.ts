@@ -582,9 +582,28 @@ async function updateMistakeCounters(
 }
 
 /**
- * Record a mistake for a game entry and return the updated state.
+ * True if the game is still unlocked. Writes to the row, so it waits its turn behind mistakes being recorded.
  */
-export async function recordMistake(entryId: string): Promise<MistakeResult> {
+export async function confirmUnlocked(entryId: string): Promise<boolean> {
+  const supabase = getDb();
+  if (!supabase) return !memoryCache.entries.get(entryId)?.game_locked;
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const db = supabase as any;
+  const { data, error } = await db
+    .from('game_entries')
+    .update({ updated_at: new Date().toISOString() })
+    .eq('id', entryId)
+    .not('game_locked', 'is', true)
+    .select('id');
+  if (error) throw new Error(`Failed to check game lock: ${error.message}`);
+  return data.length > 0;
+}
+
+/**
+ * Record a mistake for a game entry and return the updated state, or null if the game was already locked.
+ */
+export async function recordMistake(entryId: string): Promise<MistakeResult | null> {
   const supabase = getDb();
   
   if (!supabase) {
@@ -593,6 +612,7 @@ export async function recordMistake(entryId: string): Promise<MistakeResult> {
     if (!entry) {
       return { mistakesCount: 0, maxMistakes: 3, gameLocked: false };
     }
+    if (entry.game_locked) return null;
     
     // Increment mistakes
     entry.mistakes_count = (entry.mistakes_count || 0) + 1;
@@ -607,11 +627,13 @@ export async function recordMistake(entryId: string): Promise<MistakeResult> {
     };
   }
 
-  // Capped at the maximum, so simultaneous wrong guesses can't use up an extra life before it is bought
-  return updateMistakeCounters(entryId, current => ({
-    ...current,
-    mistakes_count: Math.max(current.mistakes_count, Math.min(current.mistakes_count + 1, current.max_mistakes)),
-  }));
+  // Not counted once locked, so simultaneous wrong guesses can't use up an extra life before it is bought
+  let alreadyLocked = false;
+  const result = await updateMistakeCounters(entryId, current => {
+    alreadyLocked = current.mistakes_count >= current.max_mistakes;
+    return alreadyLocked ? current : { ...current, mistakes_count: current.mistakes_count + 1 };
+  });
+  return alreadyLocked ? null : result;
 }
 
 /**
