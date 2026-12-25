@@ -109,6 +109,7 @@ interface EntryWithUser {
   id: string;
   status: 'in_progress' | 'won' | 'lost';
   user_id: string;
+  prize_transaction_hash: string | null;
   users: {
     username: string | null;
     wallet_address: string | null;
@@ -187,7 +188,7 @@ async function distributePrizes() {
   // 2. Get all entries for yesterday with user and referrer info
   const { data: entries, error } = await supabase
     .from('game_entries')
-    .select('id, status, user_id, users!inner(username, wallet_address, current_streak, has_streak_insurance, referred_by)')
+    .select('id, status, user_id, prize_transaction_hash, users!inner(username, wallet_address, current_streak, has_streak_insurance, referred_by)')
     .eq('puzzle_date', puzzleDate);
   
   if (error) {
@@ -200,6 +201,10 @@ async function distributePrizes() {
   }
   
   const typedEntries = entries as unknown as EntryWithUser[];
+
+  if (!DRY_RUN && typedEntries.some(e => e.prize_transaction_hash)) {
+    throw new Error(`Payouts for ${puzzleDate} have already started, and this script would pay those players again. Use the cron endpoint (/api/cron/distribute) instead: it pays yesterday's winners and any missed in the last few days.`);
+  }
   
   // Get all referral codes and their owner IDs for quick lookup
   const referralCodes = [...new Set(
