@@ -618,24 +618,32 @@ export async function recordGuess(entryId: string, isCorrect: boolean): Promise<
   return alreadyLocked ? null : result;
 }
 
+const memoryExtraLifePayments = new Set<string>();
+
 /**
- * Add an extra life to a game entry (called after $0.25 payment).
- * Increases max_mistakes by 1 and unlocks the game if it was locked.
+ * Grant the extra life bought by a transaction ($0.25) and return the entry's current state.
+ * Safe to repeat: the limit is derived from the distinct payments recorded for the entry.
  */
-export async function addExtraLife(entryId: string): Promise<MistakeResult> {
+export async function grantExtraLife(
+  userId: string,
+  entryId: string,
+  puzzleDate: string,
+  transactionHash: string
+): Promise<MistakeResult> {
   const supabase = getDb();
   
   if (!supabase) {
     // In-memory fallback
     const entry = memoryCache.entries.get(entryId);
-    if (!entry) {
-      return { mistakesCount: 0, maxMistakes: 4, gameLocked: false };
-    }
+    if (!entry) throw new Error('Game entry not found');
     
-    entry.max_mistakes = (entry.max_mistakes || 3) + 1;
-    entry.extra_lives_purchased = (entry.extra_lives_purchased || 0) + 1;
-    entry.game_locked = (entry.mistakes_count || 0) >= entry.max_mistakes;
-    entry.updated_at = new Date().toISOString();
+    if (!memoryExtraLifePayments.has(transactionHash)) {
+      memoryExtraLifePayments.add(transactionHash);
+      entry.max_mistakes = (entry.max_mistakes || 3) + 1;
+      entry.extra_lives_purchased = (entry.extra_lives_purchased || 0) + 1;
+      entry.game_locked = (entry.mistakes_count || 0) >= entry.max_mistakes;
+      entry.updated_at = new Date().toISOString();
+    }
     
     return {
       mistakesCount: entry.mistakes_count || 0,
@@ -644,37 +652,38 @@ export async function addExtraLife(entryId: string): Promise<MistakeResult> {
     };
   }
 
-  return updateMistakeCounters(entryId, current => ({
-    ...current,
-    max_mistakes: current.max_mistakes + 1,
-    extra_lives_purchased: current.extra_lives_purchased + 1,
-  }));
-}
-
-/**
- * Record an extra life purchase transaction.
- */
-export async function recordExtraLifePurchase(
-  userId: string,
-  gameEntryId: string,
-  puzzleDate: string,
-  transactionHash?: string
-): Promise<void> {
-  const supabase = getDb();
-  
-  if (!supabase) {
-    console.log(`[DB] Extra life purchase recorded (in-memory): user=${userId}, entry=${gameEntryId}`);
-    return;
-  }
-
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const db = supabase as any;
-  await db.from('extra_life_transactions').insert({
-    user_id: userId,
-    game_entry_id: gameEntryId,
-    puzzle_date: puzzleDate,
-    transaction_hash: transactionHash,
-  });
+  
+  const readPayments = async (): Promise<{ id: string; transaction_hash: string | null }[]> => {
+    const { data, error } = await db
+      .from('extra_life_transactions')
+      .select('id, transaction_hash')
+      .eq('game_entry_id', entryId);
+    if (error) throw new Error(`Failed to read extra life payments: ${error.message}`);
+    return data;
+  };
+
+  let payments = await readPayments();
+  if (!payments.some(p => p.transaction_hash === transactionHash)) {
+    const { error } = await db.from('extra_life_transactions').insert({
+      user_id: userId,
+      game_entry_id: entryId,
+      puzzle_date: puzzleDate,
+      transaction_hash: transactionHash,
+    });
+    if (error) throw new Error(`Failed to record extra life payment: ${error.message}`);
+    payments = await readPayments();
+  }
+  
+  // Concurrent confirms can record the same payment twice, so count distinct transactions.
+  const extraLives = new Set(payments.map(p => p.transaction_hash ?? p.id)).size;
+  
+  return updateMistakeCounters(entryId, current => ({
+    ...current,
+    max_mistakes: Math.max(current.max_mistakes, 3 + extraLives),
+    extra_lives_purchased: Math.max(current.extra_lives_purchased, extraLives),
+  }));
 }
 
 // =============================================================================
@@ -1472,6 +1481,8 @@ export async function getUserReferrer(userId: string): Promise<User | null> {
 // /api/payment/initiate and /api/payment/confirm may run on different
 // serverless instances. Losing the reference causes paid-but-no-entry bugs.
 
+const UNSETTLED_STATUSES: PaymentReferenceRow['status'][] = ['pending', 'expired'];
+
 export async function createPaymentReference(
   row: PaymentReferenceInsert
 ): Promise<PaymentReferenceRow> {
@@ -1530,39 +1541,49 @@ export async function getPaymentReferenceByRef(
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const db = supabase as any;
-  const { data } = await db
+  const { data, error } = await db
     .from('payment_references')
     .select('*')
     .eq('reference', reference)
     .maybeSingle();
 
+  if (error) throw new Error(`Failed to read payment reference: ${error.message}`);
+
   return (data as PaymentReferenceRow | null) ?? null;
 }
 
-export async function getPaymentReferenceByTransactionId(
+export async function getCompletedPaymentByTransactionId(
   transactionId: string
 ): Promise<PaymentReferenceRow | null> {
   const supabase = getDb();
 
   if (!supabase) {
     for (const ref of memoryCache.paymentReferences.values()) {
-      if (ref.transaction_id === transactionId) return ref;
+      if (ref.transaction_id === transactionId && ref.status === 'completed') return ref;
     }
     return null;
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const db = supabase as any;
-  const { data } = await db
+  const { data, error } = await db
     .from('payment_references')
     .select('*')
     .eq('transaction_id', transactionId)
+    .eq('status', 'completed')
+    .limit(1)
     .maybeSingle();
+
+  if (error) throw new Error(`Failed to check transaction use: ${error.message}`);
 
   return (data as PaymentReferenceRow | null) ?? null;
 }
 
-export async function updatePaymentReference(
+/**
+ * Settle a payment reference as completed or failed.
+ * Returns null if nothing was updated: a write error, or another request settled it first.
+ */
+export async function settlePaymentReference(
   reference: string,
   updates: PaymentReferenceUpdate
 ): Promise<PaymentReferenceRow | null> {
@@ -1571,7 +1592,7 @@ export async function updatePaymentReference(
 
   if (!supabase) {
     const existing = memoryCache.paymentReferences.get(reference);
-    if (!existing) return null;
+    if (!existing || !UNSETTLED_STATUSES.includes(existing.status)) return null;
     const next = { ...existing, ...patch } as PaymentReferenceRow;
     memoryCache.paymentReferences.set(reference, next);
     return next;
@@ -1583,6 +1604,7 @@ export async function updatePaymentReference(
     .from('payment_references')
     .update(patch)
     .eq('reference', reference)
+    .in('status', UNSETTLED_STATUSES)
     .select()
     .maybeSingle();
 
@@ -1592,29 +1614,6 @@ export async function updatePaymentReference(
   }
 
   return (data as PaymentReferenceRow | null) ?? null;
-}
-
-export async function getEntryByTransactionHash(
-  transactionHash: string
-): Promise<GameEntry | null> {
-  const supabase = getDb();
-
-  if (!supabase) {
-    for (const entry of memoryCache.entries.values()) {
-      if (entry.transaction_hash === transactionHash) return entry;
-    }
-    return null;
-  }
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const db = supabase as any;
-  const { data } = await db
-    .from('game_entries')
-    .select('*')
-    .eq('transaction_hash', transactionHash)
-    .maybeSingle();
-
-  return (data as GameEntry | null) ?? null;
 }
 
 // =============================================================================

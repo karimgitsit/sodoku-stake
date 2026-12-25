@@ -9,15 +9,13 @@ import {
   recordReferralEarning,
   getTodayStats,
   TaxRate,
-  addExtraLife,
-  recordExtraLifePurchase,
+  grantExtraLife,
   getOrCreateDailyPuzzle,
   getPaymentReferenceByRef,
-  getPaymentReferenceByTransactionId,
-  updatePaymentReference,
-  getEntryByTransactionHash,
+  getCompletedPaymentByTransactionId,
+  settlePaymentReference,
 } from '@/lib/db';
-import type { PaymentReferenceRow } from '@/types/database';
+import type { PaymentReferenceRow, User } from '@/types/database';
 
 /**
  * POST /api/payment/confirm
@@ -27,11 +25,10 @@ import type { PaymentReferenceRow } from '@/types/database';
  * reference created on one serverless instance can be confirmed on another.
  *
  * Idempotency / recovery:
- * - If the caller retries with the same reference after it's already been
- *   processed, we return the existing game entry instead of erroring.
- * - If the reference itself is missing (e.g. from an older in-memory-only
- *   deploy), we fall back to looking it up by transaction_id, so users who
- *   paid but got a "reference expired" error can still recover.
+ * - Retrying a completed reference with its own transaction_id finishes or
+ *   repeats the same grant, so a crash or a double tap never loses or doubles it.
+ * - Only a definitive verdict marks a reference failed. Anything temporary
+ *   returns 503 { retryable: true } and leaves it pending.
  *
  * Body:
  * - reference: payment reference from /api/payment/initiate
@@ -40,82 +37,118 @@ import type { PaymentReferenceRow } from '@/types/database';
 
 const APP_ID = process.env.NEXT_PUBLIC_APP_ID;
 const DEV_PORTAL_API_KEY = process.env.DEV_PORTAL_API_KEY;
+const PLATFORM_WALLET = process.env.NEXT_PUBLIC_PLATFORM_WALLET;
+const DEVELOPER_WALLET = process.env.NEXT_PUBLIC_DEVELOPER_WALLET;
+const USDC_ADDRESS =
+  process.env.USDC_CONTRACT_ADDRESS || '0x79A02482A880bCE3F13e09Da970dC34db4CD24d1';
+const USDC_NAMES = ['usdc', 'usdce', 'usdc.e', USDC_ADDRESS.toLowerCase()];
+const VERIFY_TIMEOUT_MS = 8000;
+
+// VERCEL_ENV keeps a deployment with a stray NODE_ENV=development from accepting mock payments.
+const USE_MOCK_VERIFICATION =
+  process.env.NODE_ENV === 'development' &&
+  (process.env.VERCEL_ENV ?? 'development') === 'development' &&
+  !DEV_PORTAL_API_KEY;
 
 interface TransactionResponse {
-  transaction_id: string;
-  reference: string;
-  status: 'pending' | 'mined' | 'failed';
-  chain: string;
-  network: string;
-  from_address: string;
-  to_address: string;
-  token_amount: string;
-  token: string;
-  created_at: string;
-  updated_at: string;
+  reference?: string;
+  transaction_hash?: string;
+  transaction_status?: string;
+  from?: string;
+  chain?: string;
+  timestamp?: string;
+  token_amount?: string;
+  token?: string;
+  to?: string;
+  app_id?: string;
 }
 
-async function verifyTransactionWithWorldcoin(transactionId: string): Promise<{
-  verified: boolean;
-  transaction?: TransactionResponse;
-  error?: string;
-}> {
-  // Dev mode without an API key: mock verification so we can exercise the flow
-  // locally without hitting Worldcoin.
-  if (process.env.NODE_ENV === 'development' && !DEV_PORTAL_API_KEY) {
+type Verdict =
+  | { outcome: 'verified'; from?: string }
+  // retry: no answer yet. reject: not this reference's transaction. failed: this payment is no good.
+  | { outcome: 'retry' | 'reject' | 'failed'; error: string };
+
+function retryLater(error: string) {
+  return NextResponse.json({ error, retryable: true }, { status: 503 });
+}
+
+async function verifyTransactionWithWorldcoin(
+  paymentRef: PaymentReferenceRow,
+  transactionId: string
+): Promise<Verdict> {
+  if (USE_MOCK_VERIFICATION) {
     console.log('[Payment] Dev mode: Mocking transaction verification');
-    return {
-      verified: true,
-      transaction: {
-        transaction_id: transactionId,
-        reference: 'mock_reference',
-        status: 'mined',
-        chain: 'worldchain',
-        network: 'mainnet',
-        from_address: '0xDevMockWallet1234567890abcdef1234567890ab',
-        to_address: '0x0000000000000000000000000000000000000000',
-        token_amount: '1000000',
-        token: 'USDC',
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      },
-    };
+    return { outcome: 'verified', from: '0xDevMockWallet1234567890abcdef1234567890ab' };
   }
 
-  if (!DEV_PORTAL_API_KEY || !APP_ID) {
-    console.error('[Payment] Missing DEV_PORTAL_API_KEY or APP_ID');
-    return { verified: false, error: 'Server configuration error' };
+  // Must match the wallet the client pays for each type (see lib/worldcoin.ts).
+  const recipient = paymentRef.type === 'reveal' ? DEVELOPER_WALLET : PLATFORM_WALLET;
+
+  if (!DEV_PORTAL_API_KEY || !APP_ID || !recipient) {
+    console.error('[Payment] Missing DEV_PORTAL_API_KEY, APP_ID or recipient wallet');
+    return { outcome: 'retry', error: 'Server configuration error' };
   }
 
+  let transaction: TransactionResponse;
   try {
     const response = await fetch(
-      `https://developer.worldcoin.org/api/v2/minikit/transaction/${transactionId}?app_id=${APP_ID}`,
+      `https://developer.worldcoin.org/api/v2/minikit/transaction/${encodeURIComponent(transactionId)}?app_id=${APP_ID}&type=payment`,
       {
         method: 'GET',
         headers: { Authorization: `Bearer ${DEV_PORTAL_API_KEY}` },
+        signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS),
       }
     );
 
     if (!response.ok) {
       const errorText = await response.text();
       console.error('[Payment] Worldcoin API error:', response.status, errorText);
-      return { verified: false, error: `Verification failed: ${response.status}` };
+      return { outcome: 'retry', error: 'Could not verify the payment yet. Please try again.' };
     }
 
-    const transaction = (await response.json()) as TransactionResponse;
-
-    // Only "failed" is a hard reject. We accept both "pending" and "mined"
-    // because World Chain mines quickly and the client typically calls confirm
-    // before the transaction has propagated to the mined state.
-    if (transaction.status === 'failed') {
-      return { verified: false, error: 'Transaction failed' };
-    }
-
-    return { verified: true, transaction };
+    transaction = ((await response.json()) ?? {}) as TransactionResponse;
   } catch (error) {
     console.error('[Payment] Error verifying with Worldcoin:', error);
-    return { verified: false, error: 'Failed to verify payment' };
+    return { outcome: 'retry', error: 'Could not verify the payment yet. Please try again.' };
   }
+
+  const { reference, transaction_status: status, token_amount: amount, token, to } = transaction;
+
+  if (reference && reference !== paymentRef.reference) {
+    console.error(`[Payment] Transaction ${transactionId} belongs to another reference`);
+    return { outcome: 'reject', error: 'Transaction does not match this payment' };
+  }
+
+  if (reference && status === 'failed') {
+    return { outcome: 'failed', error: 'Transaction failed' };
+  }
+
+  // "pending" is accepted as well as "mined", because the client typically calls
+  // confirm before the transaction has propagated to the mined state.
+  if (
+    !reference ||
+    !(status === 'pending' || status === 'mined') ||
+    !/^\d+$/.test(String(amount)) ||
+    !token ||
+    !to
+  ) {
+    console.error('[Payment] Unexpected Worldcoin response, fields:', Object.keys(transaction));
+    return { outcome: 'retry', error: 'Could not verify the payment yet. Please try again.' };
+  }
+
+  const mismatches = [
+    BigInt(String(amount)) !== BigInt(paymentRef.token_amount) && 'amount',
+    to.toLowerCase() !== recipient.toLowerCase() && 'recipient',
+    !USDC_NAMES.includes(token.toLowerCase()) && 'token',
+    transaction.app_id && transaction.app_id !== APP_ID && 'app',
+  ].filter(Boolean);
+
+  if (mismatches.length > 0) {
+    console.error(`[Payment] Transaction ${transactionId} has the wrong ${mismatches.join(', ')}`);
+    return { outcome: 'failed', error: `Payment has the wrong ${mismatches.join(', ')}` };
+  }
+
+  return { outcome: 'verified', from: transaction.from };
 }
 
 export async function POST(request: NextRequest) {
@@ -131,17 +164,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Missing transaction_id' }, { status: 400 });
     }
 
-    // Primary lookup: by reference. Fall back to transaction_id so users whose
-    // reference was lost (e.g. in-memory-map era) can still recover their entry.
-    let paymentRef: PaymentReferenceRow | null = await getPaymentReferenceByRef(reference);
-    if (!paymentRef) {
-      paymentRef = await getPaymentReferenceByTransactionId(transaction_id);
-      if (paymentRef) {
-        console.warn(
-          `[Payment] Reference ${reference} missing; recovered via transaction_id=${transaction_id}`
-        );
-      }
-    }
+    let paymentRef = await getPaymentReferenceByRef(reference);
 
     if (!paymentRef) {
       return NextResponse.json(
@@ -154,13 +177,6 @@ export async function POST(request: NextRequest) {
       `[Payment] Confirming ${paymentRef.type} payment: reference=${paymentRef.reference}, tx=${transaction_id}, status=${paymentRef.status}`
     );
 
-    // Idempotent retry: if we already processed this reference, return the
-    // existing state instead of erroring. This is what keeps users who
-    // double-tap or reload from getting stuck.
-    if (paymentRef.status === 'completed') {
-      return await returnExistingState(paymentRef, transaction_id);
-    }
-
     if (paymentRef.status === 'failed') {
       return NextResponse.json(
         { error: 'This payment previously failed. Please start a new payment.' },
@@ -168,143 +184,116 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const verification = await verifyTransactionWithWorldcoin(transaction_id);
-
-    if (!verification.verified) {
-      await updatePaymentReference(reference, {
-        status: 'failed',
-        transaction_id,
-        error_message: verification.error ?? null,
-      });
+    if (paymentRef.status === 'completed' && paymentRef.transaction_id !== transaction_id) {
       return NextResponse.json(
-        { error: verification.error || 'Payment verification failed' },
+        { error: 'Transaction does not match this payment' },
         { status: 400 }
       );
     }
 
-    if (verification.transaction?.reference && verification.transaction.reference !== reference) {
-      // Some API responses omit the reference; we only log a mismatch rather
-      // than reject, to avoid false negatives.
-      console.warn('[Payment] Reference mismatch - proceeding anyway');
-    }
+    let firstConfirm = false;
 
-    await updatePaymentReference(reference, {
-      status: 'completed',
-      transaction_id,
-    });
+    if (paymentRef.status !== 'completed') {
+      const usedBy = await getCompletedPaymentByTransactionId(transaction_id);
+      if (usedBy && usedBy.reference !== reference) {
+        console.error(`[Payment] Transaction ${transaction_id} was already used by another reference`);
+        return NextResponse.json(
+          { error: 'This transaction was already used for another payment' },
+          { status: 400 }
+        );
+      }
 
-    const walletAddressFromTx = verification.transaction?.from_address;
-    if (walletAddressFromTx) {
-      console.log(`[Payment] Wallet address from transaction: ${walletAddressFromTx}`);
+      const verdict = await verifyTransactionWithWorldcoin(paymentRef, transaction_id);
+
+      if (verdict.outcome === 'retry') {
+        return retryLater(verdict.error);
+      }
+
+      if (verdict.outcome !== 'verified') {
+        if (verdict.outcome === 'failed') {
+          await settlePaymentReference(reference, {
+            status: 'failed',
+            transaction_id,
+            error_message: verdict.error,
+          });
+        }
+        return NextResponse.json({ error: verdict.error }, { status: 400 });
+      }
+
+      const settled = await settlePaymentReference(reference, {
+        status: 'completed',
+        transaction_id,
+        ...(verdict.from && { wallet_address: verdict.from }),
+      });
+      firstConfirm = settled !== null;
+
+      // Not settled by us: go on only if a concurrent confirm completed it with this transaction.
+      paymentRef = settled ?? (await getPaymentReferenceByRef(reference));
+      if (paymentRef?.status !== 'completed' || paymentRef.transaction_id !== transaction_id) {
+        return retryLater('Could not record the payment yet. Please try again.');
+      }
     }
 
     if (paymentRef.type === 'entry') {
-      return await handleEntryPayment(paymentRef, transaction_id, walletAddressFromTx);
+      return await handleEntryPayment(paymentRef, transaction_id);
     } else if (paymentRef.type === 'extra_life') {
-      return await handleExtraLifePayment(paymentRef, transaction_id, walletAddressFromTx);
+      return await handleExtraLifePayment(paymentRef, transaction_id);
     } else {
-      return await handleRevealPayment(paymentRef, transaction_id, walletAddressFromTx);
+      return await handleRevealPayment(paymentRef, transaction_id, firstConfirm);
     }
   } catch (error) {
     console.error('[Payment] Error confirming payment:', error);
-    return NextResponse.json({ error: 'Failed to confirm payment' }, { status: 500 });
+    return retryLater('Failed to confirm payment');
   }
 }
 
-/**
- * Idempotent path: the reference is already marked completed, so return the
- * existing game state instead of forcing the client through a failure.
- */
-async function returnExistingState(
-  paymentRef: PaymentReferenceRow,
-  transactionId: string
-): Promise<NextResponse> {
-  if (paymentRef.type === 'entry') {
-    const user = await getOrCreateUser(
-      paymentRef.user_id,
-      paymentRef.username ?? undefined,
-      paymentRef.wallet_address ?? undefined
-    );
-
-    // Prefer the entry created by this exact transaction; fall back to the
-    // user's entry for that day so clients with a valid paid reference always
-    // get a playable puzzle back.
-    const entry =
-      (await getEntryByTransactionHash(transactionId)) ??
-      (await getUserEntry(user.id, paymentRef.puzzle_date));
-
-    if (!entry) {
-      // Reference says completed but no entry exists - something went wrong
-      // after the on-chain transfer. Tell the client so we can surface it.
-      return NextResponse.json(
-        { error: 'Payment recorded but no game entry found. Contact support.' },
-        { status: 500 }
-      );
-    }
-
-    const { puzzle, difficulty } = await getOrCreateDailyPuzzle(paymentRef.puzzle_date);
-    const { applyVariantMapping } = await import('@/lib/variant');
-    const variantPuzzle = applyVariantMapping(puzzle, user.id, paymentRef.puzzle_date);
-
-    return NextResponse.json({
-      success: true,
-      message: 'Entry already confirmed. Welcome back!',
-      puzzle: variantPuzzle,
-      date: paymentRef.puzzle_date,
-      difficulty,
-      entryId: entry.id,
-      userStats: {
-        currentStreak: user.current_streak || 0,
-        longestStreak: user.longest_streak || 0,
-        hasStreakInsurance: user.has_streak_insurance || false,
-      },
-    });
-  }
-
-  // Reveals and extra lives are one-shot side effects; a retry shouldn't
-  // replay them. Return a neutral success to keep the client happy.
-  return NextResponse.json(
-    { success: true, message: 'Payment already processed.' },
-    { status: 200 }
-  );
+// Prizes go to wallet_address, so a payment may fill it but never replace it.
+async function getPayingUser(paymentRef: PaymentReferenceRow): Promise<User> {
+  const user = await getOrCreateUser(paymentRef.user_id, paymentRef.username ?? undefined);
+  if (user.wallet_address || !paymentRef.wallet_address) return user;
+  return getOrCreateUser(paymentRef.user_id, undefined, paymentRef.wallet_address);
 }
 
-async function handleEntryPayment(
-  paymentRef: PaymentReferenceRow,
-  transactionId: string,
-  walletAddressFromTx?: string
+// The player has already paid, so a commission error must not fail the request.
+async function recordCommission(
+  userId: string,
+  type: 'entry' | 'reveal',
+  sourceId: string,
+  puzzleDate: string
 ) {
-  const { user_id: userId, puzzle_date: puzzleDate, username } = paymentRef;
-  const walletAddress = walletAddressFromTx || paymentRef.wallet_address || undefined;
+  try {
+    const referrer = await getUserReferrer(userId);
+    if (!referrer) return;
+    const taxRate: TaxRate = type === 'entry' ? (await getTodayStats(puzzleDate)).taxRate : 20;
+    await recordReferralEarning(referrer.id, userId, type, sourceId, puzzleDate, taxRate);
+    console.log(`[Payment] Recorded ${type} referral commission for referrer ${referrer.id}`);
+  } catch (error) {
+    console.error('[Payment] Failed to record referral commission:', error);
+  }
+}
 
-  const user = await getOrCreateUser(userId, username ?? undefined, walletAddress);
+async function handleEntryPayment(paymentRef: PaymentReferenceRow, transactionId: string) {
+  const { puzzle_date: puzzleDate } = paymentRef;
+
+  const user = await getPayingUser(paymentRef);
 
   // If an entry already exists for this user + day, return it instead of
   // erroring out. The on-chain transfer has already happened, so erroring here
   // is exactly the "paid but can't play" failure mode we're fixing.
-  const existing = await getUserEntry(user.id, puzzleDate);
+  let entry = await getUserEntry(user.id, puzzleDate);
   const { puzzle, difficulty, puzzleId } = await getOrCreateDailyPuzzle(puzzleDate);
   const { applyVariantMapping } = await import('@/lib/variant');
   const variantPuzzle = applyVariantMapping(puzzle, user.id, puzzleDate);
 
-  let entry = existing;
   if (!entry) {
     const variantSeed = generateVariantSeed(user.id, puzzleDate);
-    entry = await createGameEntry(user.id, puzzleId, puzzleDate, variantSeed, transactionId);
-
-    // Referral commission only on the first successful entry creation.
-    const referrer = await getUserReferrer(user.id);
-    if (referrer) {
-      const stats = await getTodayStats(puzzleDate);
-      await recordReferralEarning(
-        referrer.id,
-        user.id,
-        'entry',
-        entry.id,
-        puzzleDate,
-        stats.taxRate as TaxRate
-      );
-      console.log(`[Payment] Recorded referral commission for referrer ${referrer.id}`);
+    try {
+      entry = await createGameEntry(user.id, puzzleId, puzzleDate, variantSeed, transactionId);
+      await recordCommission(user.id, 'entry', entry.id, puzzleDate);
+    } catch (error) {
+      // A concurrent confirm may have created it; that request records the commission.
+      entry = await getUserEntry(user.id, puzzleDate);
+      if (!entry) throw error;
     }
   } else {
     console.log(
@@ -332,16 +321,15 @@ async function handleEntryPayment(
 async function handleRevealPayment(
   paymentRef: PaymentReferenceRow,
   transactionId: string,
-  walletAddressFromTx?: string
+  firstConfirm: boolean
 ) {
-  const { user_id: userId, puzzle_date: puzzleDate, cell_row, cell_col, username } = paymentRef;
-  const walletAddress = walletAddressFromTx || paymentRef.wallet_address || undefined;
+  const { puzzle_date: puzzleDate, cell_row, cell_col } = paymentRef;
 
   if (cell_row === null || cell_col === null) {
     return NextResponse.json({ error: 'Missing cell position' }, { status: 400 });
   }
 
-  const user = await getOrCreateUser(userId, username ?? undefined, walletAddress);
+  const user = await getPayingUser(paymentRef);
 
   const { solution } = await getOrCreateDailyPuzzle(puzzleDate);
 
@@ -350,19 +338,9 @@ async function handleRevealPayment(
   const baseSolutionValue = solution[cell_row][cell_col];
   const mappedValue = mapping.get(baseSolutionValue) || baseSolutionValue;
 
-  await recordReveal(user.id, puzzleDate, cell_row, cell_col, transactionId);
-
-  const referrer = await getUserReferrer(user.id);
-  if (referrer) {
-    await recordReferralEarning(
-      referrer.id,
-      user.id,
-      'reveal',
-      transactionId,
-      puzzleDate,
-      20 as TaxRate
-    );
-    console.log(`[Payment] Recorded reveal referral commission for referrer ${referrer.id}`);
+  if (firstConfirm) {
+    await recordReveal(user.id, puzzleDate, cell_row, cell_col, transactionId);
+    await recordCommission(user.id, 'reveal', transactionId, puzzleDate);
   }
 
   console.log(
@@ -378,27 +356,24 @@ async function handleRevealPayment(
   });
 }
 
-async function handleExtraLifePayment(
-  paymentRef: PaymentReferenceRow,
-  transactionId: string,
-  walletAddressFromTx?: string
-) {
-  const { user_id: userId, puzzle_date: puzzleDate, game_entry_id: gameEntryId, username } = paymentRef;
-  const walletAddress = walletAddressFromTx || paymentRef.wallet_address || undefined;
+async function handleExtraLifePayment(paymentRef: PaymentReferenceRow, transactionId: string) {
+  const { puzzle_date: puzzleDate, game_entry_id: gameEntryId } = paymentRef;
 
   if (!gameEntryId) {
     return NextResponse.json({ error: 'Missing game entry ID' }, { status: 400 });
   }
 
-  const user = await getOrCreateUser(userId, username ?? undefined, walletAddress);
+  const user = await getPayingUser(paymentRef);
 
   const entry = await getUserEntry(user.id, puzzleDate);
-  if (!entry || entry.id !== gameEntryId) {
+  if (!entry) {
+    return retryLater('Could not load your game yet. Please try again.');
+  }
+  if (entry.id !== gameEntryId) {
     return NextResponse.json({ error: 'Invalid game entry' }, { status: 400 });
   }
 
-  const result = await addExtraLife(gameEntryId);
-  await recordExtraLifePurchase(user.id, gameEntryId, puzzleDate, transactionId);
+  const result = await grantExtraLife(user.id, gameEntryId, puzzleDate, transactionId);
 
   console.log(
     `[Payment] Extra life confirmed: user=${user.id.substring(0, 16)}..., maxMistakes=${result.maxMistakes}`
