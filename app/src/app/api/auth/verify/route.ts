@@ -21,7 +21,7 @@ const DEV_WALLET = '0xdead00000000000000000000000000000000dead';
  */
 export async function POST(request: NextRequest) {
   try {
-    const { address, message, signature, previousUserId, dev } = await request.json();
+    const { address, message, signature, previousUserId, username, dev } = await request.json();
     let wallet: string;
 
     if (process.env.NODE_ENV === 'development' && dev === true) {
@@ -38,7 +38,8 @@ export async function POST(request: NextRequest) {
       const verified = await verifyWalletSignature(
         { address: String(address), message: String(message), signature: String(signature) },
         nonce,
-        request.headers.get('host')
+        request.headers.get('host'),
+        request.headers.get('x-forwarded-host')
       );
       if (!verified) {
         return NextResponse.json(
@@ -49,7 +50,7 @@ export async function POST(request: NextRequest) {
       wallet = address;
     }
 
-    const user = await getUserForWallet(wallet, previousUserId);
+    const user = await getUserForWallet(wallet, previousUserId, username);
     const response = NextResponse.json({ user: toPublicUser(user) });
     response.cookies.set(
       SESSION_COOKIE,

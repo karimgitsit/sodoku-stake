@@ -29,6 +29,7 @@ const USDC_ADDRESS = process.env.USDC_CONTRACT_ADDRESS || '0x79A02482A880bCE3F13
 
 // Entry fee and rates
 const ENTRY_FEE = 1.00;
+const EXTRA_LIFE_FEE = 0.25;
 const BASE_REFERRAL_RATE = 0.10;
 
 // USDC ERC-20 minimal ABI
@@ -46,7 +47,7 @@ const LAST_BROADCAST_MS = maxDuration * 1000 - SETTLE_TIMEOUT_MS - 15_000;
 
 // How far back to look for winners an earlier run left unpaid.
 const LOOKBACK_DAYS = 7;
-const ENTRY_COLUMNS = 'id, status, user_id, puzzle_date, prize_amount, refund_amount, prize_transaction_hash, streak_insurance_applied, users!inner(username, wallet_address, current_streak, has_streak_insurance, referred_by)';
+const ENTRY_COLUMNS = 'id, puzzle_id, status, user_id, puzzle_date, prize_amount, refund_amount, prize_transaction_hash, streak_insurance_applied, extra_lives_purchased, users!inner(username, wallet_address, current_streak, has_streak_insurance, referred_by)';
 
 // Notification API
 const NOTIFICATION_API_URL = 'https://developer.worldcoin.org/api/v2/minikit/send-notification';
@@ -57,6 +58,7 @@ const NOTIFICATION_API_URL = 'https://developer.worldcoin.org/api/v2/minikit/sen
 
 interface EntryWithUser {
   id: string;
+  puzzle_id: string;
   status: 'in_progress' | 'won' | 'lost';
   user_id: string;
   puzzle_date: string;
@@ -64,6 +66,7 @@ interface EntryWithUser {
   refund_amount: number | null;
   prize_transaction_hash: string | null;
   streak_insurance_applied: boolean;
+  extra_lives_purchased: number | null;
   users: {
     username: string | null;
     wallet_address: string | null;
@@ -205,7 +208,7 @@ async function sendPrizeNotification(
   username: string,
   prizeAmount: number
 ): Promise<boolean> {
-  const apiKey = process.env.WORLD_API_KEY;
+  const apiKey = process.env.WORLD_API_KEY || process.env.DEV_PORTAL_API_KEY;
   const appId = process.env.NEXT_PUBLIC_APP_ID;
   
   if (!apiKey || !appId) return false;
@@ -287,14 +290,19 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   );
   const earlierInsurance = earlierEntries.filter(e => e.status !== 'won' && isClaimed(e));
 
-  // Each day's entry fees belong to that day, so fees already paid for later puzzles are left alone.
-  const countEntries = async (query: PromiseLike<{ count: number | null; error: { message: string } | null }>) => {
-    const { count, error: countError } = await query;
-    if (countError || count === null) throw new Error(`Database error: ${countError?.message ?? 'no count'}`);
-    return count;
+  // Each day's entry and extra-life fees belong to that day, so fees already paid for later puzzles are left alone.
+  const sumPoolFees = async (
+    query: PromiseLike<{ data: { extra_lives_purchased: number | null }[] | null; error: { message: string } | null }>
+  ) => {
+    const { data, error: queryError } = await query;
+    if (queryError || !data) throw new Error(`Database error: ${queryError?.message ?? 'no entries'}`);
+    return data.reduce(
+      (sum, row) => sum + ENTRY_FEE + (row.extra_lives_purchased ?? 0) * EXTRA_LIFE_FEE,
+      0
+    );
   };
-  const laterFees = toUnits(ENTRY_FEE * await countEntries(
-    supabase.from('game_entries').select('id', { count: 'exact', head: true }).gt('puzzle_date', puzzleDate)
+  const laterFees = toUnits(await sumPoolFees(
+    supabase.from('game_entries').select('extra_lives_purchased').gt('puzzle_date', puzzleDate)
   ));
   
   if ((!entries || entries.length === 0) && earlierWinners.length === 0 && earlierInsurance.length === 0) {
@@ -525,8 +533,8 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
     if (units > ZERO) debts.push(...owed.map(winner => ({ winner, units })));
     else {
       // Its prizes were never worked out, so that date's fees are held back until someone decides.
-      unknownFees += toUnits(ENTRY_FEE * await countEntries(
-        supabase.from('game_entries').select('id', { count: 'exact', head: true }).eq('puzzle_date', date)
+      unknownFees += toUnits(await sumPoolFees(
+        supabase.from('game_entries').select('extra_lives_purchased').eq('puzzle_date', date)
       ));
       recovery.failed += owed.length;
       console.error(`[Distribute] 🔎 MANUAL REVIEW: ${owed.length} winner(s) on ${date} have no recorded prize. Check on chain that they were not paid, then set refund_amount on each to the prize owed, or prize_amount to 0 to write it off.`);
@@ -537,7 +545,11 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   const claimedDebts = debts.filter(d => isClaimed(d.winner));
   let reserved = total(debts);
   // Fees of a date that has already paid out are gone from the wallet, so there is nothing left to protect.
-  const todaysFees = typedEntries.some(e => e.prize_transaction_hash) ? ZERO : toUnits(ENTRY_FEE * typedEntries.length);
+  const todaysPoolAmount = typedEntries.reduce(
+    (sum, e) => sum + ENTRY_FEE + (e.extra_lives_purchased ?? 0) * EXTRA_LIFE_FEE,
+    0
+  );
+  const todaysFees = typedEntries.some(e => e.prize_transaction_hash) ? ZERO : toUnits(todaysPoolAmount);
 
   for (const { winner, units } of debts.filter(d => !claimedDebts.includes(d))) {
     const label = `$${toUSDC(units)} owed to ${winner.id} since ${winner.puzzle_date}`;
@@ -755,6 +767,35 @@ async function distributePrizes(puzzleDate: string): Promise<DistributionResult>
   }
   
   const totalDistributed = (successfulPayouts * payoutPerWinner) + (insurancePayouts * actualInsurancePayout) + recoveredUSDC;
+
+  // Persist daily summary so new-puzzle notifications and historical stats can read yesterday's results.
+  const puzzleId = typedEntries[0]?.puzzle_id;
+  if (puzzleId) {
+    try {
+      const { error: resultsError } = await supabase
+        .from('daily_results')
+        .upsert(
+          {
+            puzzle_id: puzzleId,
+            date: puzzleDate,
+            total_players: totalPlayers,
+            total_winners: winnerCount,
+            total_entry_pool: Number(todaysPoolAmount.toFixed(2)),
+            applied_tax_rate: Math.round(platformFeePercent * 100),
+            platform_fee: Number(platformFee.toFixed(2)),
+            prize_pool: Number(prizePool.toFixed(2)),
+            prize_per_winner: winnerCount > 0 ? Number(payoutPerWinner.toFixed(2)) : 0,
+            distributed_at: new Date().toISOString(),
+          },
+          { onConflict: 'date' }
+        );
+      if (resultsError) {
+        console.error('[Distribute] ⚠️ Failed to record daily_results:', resultsError.message);
+      }
+    } catch (err) {
+      console.error('[Distribute] ⚠️ Error recording daily_results:', err);
+    }
+  }
   
   return {
     success: true,

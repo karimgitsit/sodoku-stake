@@ -5,6 +5,7 @@ import { SudokuGrid } from '@/components/SudokuGrid';
 import { NumberPad } from '@/components/NumberPad';
 import { useEffect, useState } from 'react';
 import { payExtraLife } from '@/lib/worldcoin';
+import { useWallet } from '@/components/MiniKitProvider';
 
 export function PuzzleScreen() {
   const { 
@@ -25,6 +26,7 @@ export function PuzzleScreen() {
     unlockGame,
   } = useGameStore();
   
+  const { signIn } = useWallet();
   const [elapsedTime, setElapsedTime] = useState('00:00');
   const [showSuccess, setShowSuccess] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -94,9 +96,12 @@ export function PuzzleScreen() {
     setPurchaseError(null);
 
     try {
+      // Re-authenticate silently (or prompt if session expired mid-game) before initiating payment
+      const signedInUser = await signIn();
+
       console.log('[ExtraLife] Processing $0.25 payment...');
       
-      const result = await payExtraLife(puzzleUserId, puzzleDate, gameEntryId);
+      const result = await payExtraLife(signedInUser.id, puzzleDate, gameEntryId);
       
       if (!result.success) {
         throw new Error(result.error || 'Payment failed');
@@ -106,9 +111,9 @@ export function PuzzleScreen() {
       
       // Update local state
       setMistakesState({
-        mistakesCount: result.mistakesCount || mistakesCount,
-        maxMistakes: result.maxMistakes || maxMistakes + 1,
-        gameLocked: result.gameLocked || false,
+        mistakesCount: result.mistakesCount ?? mistakesCount,
+        maxMistakes: result.maxMistakes ?? maxMistakes + 1,
+        gameLocked: result.gameLocked ?? false,
       });
       
       if (!result.gameLocked) {

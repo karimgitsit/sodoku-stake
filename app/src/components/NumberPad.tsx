@@ -3,6 +3,7 @@
 import { useGameStore } from '@/store/gameStore';
 import { useState } from 'react';
 import { payRevealFee } from '@/lib/worldcoin';
+import { useWallet } from '@/components/MiniKitProvider';
 
 export function NumberPad() {
   const { 
@@ -20,6 +21,7 @@ export function NumberPad() {
     gameLocked
   } = useGameStore();
   
+  const { signIn } = useWallet();
   const [showHintConfirm, setShowHintConfirm] = useState(false);
   const [isProcessingReveal, setIsProcessingReveal] = useState(false);
   const [revealError, setRevealError] = useState<string | null>(null);
@@ -52,11 +54,14 @@ export function NumberPad() {
     setRevealError(null);
     
     try {
+      // Re-authenticate silently (or prompt if session expired mid-game) before initiating payment
+      const signedInUser = await signIn();
+
       // New secure payment flow: initiate → pay → confirm
       // The payRevealFee function now handles everything and returns the value directly
       console.log('[Reveal] Processing $0.20 payment (secure flow)...');
       
-      const payResult = await payRevealFee(puzzleUserId, puzzleDate, { row, col });
+      const payResult = await payRevealFee(signedInUser.id, puzzleDate, { row, col });
       
       if (!payResult.success) {
         throw new Error(payResult.error || 'Payment failed');

@@ -14,7 +14,7 @@ import { getServerClient } from './supabase';
 // =============================================================================
 
 const WORLD_APP_ID = process.env.NEXT_PUBLIC_APP_ID || '';
-const WORLD_API_KEY = process.env.WORLD_API_KEY || ''; // API key from Developer Portal
+const WORLD_API_KEY = process.env.WORLD_API_KEY || process.env.DEV_PORTAL_API_KEY || ''; // API key from Developer Portal
 
 // World App Notification API endpoint
 const NOTIFICATION_API_URL = 'https://developer.worldcoin.org/api/v2/minikit/send-notification';
@@ -421,16 +421,29 @@ async function logNotification(
     return null;
   }
   
-  // Update template metrics
+  // Update template metrics (best-effort; never break notification tracking)
   if (result.success) {
-    await db
-      .from('notification_templates')
-      .update({
-        total_sent: db.raw('total_sent + 1'),
-      })
-      .eq('notification_type', type)
-      .eq('notification_subtype', subtype)
-      .eq('variant', variant);
+    try {
+      const { data: tpl } = await db
+        .from('notification_templates')
+        .select('id, total_sent')
+        .eq('notification_type', type)
+        .eq('notification_subtype', subtype)
+        .eq('variant', variant)
+        .maybeSingle();
+
+      if (tpl) {
+        await db
+          .from('notification_templates')
+          .update({
+            total_sent: (tpl.total_sent || 0) + 1,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', tpl.id);
+      }
+    } catch (metricsError) {
+      console.error('[Notifications] Failed to update template metrics:', metricsError);
+    }
   }
   
   return data?.id || null;
@@ -1035,14 +1048,14 @@ export async function getYesterdayResults(): Promise<{
   const db = supabase as any;
   
   const yesterday = new Date();
-  yesterday.setDate(yesterday.getDate() - 1);
-  const yesterdayStr = yesterday.toISOString().split('T')[0];
+  yesterday.setUTCDate(yesterday.getUTCDate() - 1);
+  const yesterdayStr = `${yesterday.getUTCFullYear()}-${String(yesterday.getUTCMonth() + 1).padStart(2, '0')}-${String(yesterday.getUTCDate()).padStart(2, '0')}`;
   
   const { data: result } = await db
     .from('daily_results')
     .select('total_players, total_winners, prize_per_winner')
     .eq('date', yesterdayStr)
-    .single();
+    .maybeSingle();
   
   if (!result) {
     return null;

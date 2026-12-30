@@ -811,11 +811,14 @@ export const useGameStore = create<GameState>((set, get) => ({
 
   setLastMistakeMessage: (message) => set({ lastMistakeMessage: message }),
 
-  unlockGame: () => set({
-    gameLocked: false,
-    gameStatus: 'playing',
-    lastMistakeMessage: null,
-  }),
+  unlockGame: () => {
+    set({
+      gameLocked: false,
+      gameStatus: 'playing',
+      lastMistakeMessage: null,
+    });
+    get().saveProgress();
+  },
 
   setUserInfo: (info) => set({
     username: info.username,

@@ -2,7 +2,7 @@
 
 import { ReactNode, useCallback, useEffect, useState, createContext, useContext } from 'react';
 import { MiniKit } from '@worldcoin/minikit-js';
-import { ensureSignedIn, isMiniKitAvailable, type SignedInUser } from '@/lib/worldcoin';
+import { checkExistingSession, ensureSignedIn, isMiniKitAvailable, type SignedInUser } from '@/lib/worldcoin';
 
 interface MiniKitProviderProps {
   children: ReactNode;
@@ -47,9 +47,18 @@ export function MiniKitProvider({ children }: MiniKitProviderProps) {
     []
   );
 
+  // Silently restore an existing session cookie on launch without popping up walletAuth unprompted.
   useEffect(() => {
-    signIn().catch(() => {});
-  }, [signIn]);
+    let cancelled = false;
+    checkExistingSession().then((existingUser) => {
+      if (!cancelled && existingUser) {
+        setUser((current) => (current?.id === existingUser.id ? current : existingUser));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // MiniKit.walletAuth does not return the username, so it needs its own lookup.
   const walletAddress = user?.walletAddress;

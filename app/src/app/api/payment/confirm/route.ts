@@ -44,6 +44,13 @@ const DEVELOPER_WALLET = process.env.NEXT_PUBLIC_DEVELOPER_WALLET;
 const USDC_ADDRESS =
   process.env.USDC_CONTRACT_ADDRESS || '0x79A02482A880bCE3F13e09Da970dC34db4CD24d1';
 const USDC_NAMES = ['usdc', 'usdce', 'usdc.e', USDC_ADDRESS.toLowerCase()];
+const ACCEPTED_TRANSACTION_STATUSES = new Set([
+  'pending',
+  'mined',
+  'completed',
+  'submitted',
+  'success',
+]);
 const VERIFY_TIMEOUT_MS = 8000;
 
 // VERCEL_ENV keeps a deployment with a stray NODE_ENV=development from accepting mock payments.
@@ -52,14 +59,28 @@ const USE_MOCK_VERIFICATION =
   (process.env.VERCEL_ENV ?? 'development') === 'development' &&
   !DEV_PORTAL_API_KEY;
 
+// World's live Developer Portal endpoint forwards the internal payments service record in camelCase
+// (transactionStatus, inputTokenAmount, inputToken, recipientAddress, fromWalletAddress, miniappId),
+// while the OpenAPI spec documents snake_case. Accept both so either shape verifies strictly.
 interface TransactionResponse {
   reference?: string;
+  referenceId?: string;
+  transactionId?: string;
+  transactionHash?: string;
+  transactionStatus?: string;
+  fromWalletAddress?: string;
+  recipientAddress?: string;
+  inputToken?: string;
+  inputTokenAmount?: string | number;
+  miniappId?: string;
+  network?: string;
+  updatedAt?: string;
   transaction_hash?: string;
   transaction_status?: string;
   from?: string;
   chain?: string;
   timestamp?: string;
-  token_amount?: string;
+  token_amount?: string | number;
   token?: string;
   to?: string;
   app_id?: string;
@@ -114,7 +135,13 @@ async function verifyTransactionWithWorldcoin(
     return { outcome: 'retry', error: 'Could not verify the payment yet. Please try again.' };
   }
 
-  const { reference, transaction_status: status, token_amount: amount, token, to } = transaction;
+  const reference = transaction.reference ?? transaction.referenceId;
+  const status = (transaction.transactionStatus ?? transaction.transaction_status)?.toLowerCase();
+  const amount = transaction.inputTokenAmount ?? transaction.token_amount;
+  const token = transaction.inputToken ?? transaction.token;
+  const to = transaction.recipientAddress ?? transaction.to;
+  const from = transaction.fromWalletAddress ?? transaction.from;
+  const appId = transaction.miniappId ?? transaction.app_id;
 
   if (reference && reference !== paymentRef.reference) {
     console.error(`[Payment] Transaction ${transactionId} belongs to another reference`);
@@ -125,16 +152,23 @@ async function verifyTransactionWithWorldcoin(
     return { outcome: 'failed', error: 'Transaction failed' };
   }
 
-  // "pending" is accepted as well as "mined", because the client typically calls
-  // confirm before the transaction has propagated to the mined state.
+  // "pending"/"submitted" are accepted alongside "mined"/"completed", because the client
+  // typically calls confirm before the transaction has propagated to the mined state.
   if (
     !reference ||
-    !(status === 'pending' || status === 'mined') ||
+    !status ||
+    !ACCEPTED_TRANSACTION_STATUSES.has(status) ||
     !/^\d+$/.test(String(amount)) ||
     !token ||
     !to
   ) {
-    console.error('[Payment] Unexpected Worldcoin response, fields:', Object.keys(transaction));
+    console.error('[Payment] Unexpected Worldcoin response, fields:', Object.keys(transaction), {
+      hasReference: Boolean(reference),
+      status,
+      hasAmount: amount !== undefined && amount !== null,
+      hasToken: Boolean(token),
+      hasTo: Boolean(to),
+    });
     return { outcome: 'retry', error: 'Could not verify the payment yet. Please try again.' };
   }
 
@@ -142,7 +176,7 @@ async function verifyTransactionWithWorldcoin(
     BigInt(String(amount)) !== BigInt(paymentRef.token_amount) && 'amount',
     to.toLowerCase() !== recipient.toLowerCase() && 'recipient',
     !USDC_NAMES.includes(token.toLowerCase()) && 'token',
-    transaction.app_id && transaction.app_id !== APP_ID && 'app',
+    appId && appId !== APP_ID && 'app',
   ].filter(Boolean);
 
   if (mismatches.length > 0) {
@@ -150,7 +184,7 @@ async function verifyTransactionWithWorldcoin(
     return { outcome: 'failed', error: `Payment has the wrong ${mismatches.join(', ')}` };
   }
 
-  return { outcome: 'verified', from: transaction.from };
+  return { outcome: 'verified', from };
 }
 
 export async function POST(request: NextRequest) {
