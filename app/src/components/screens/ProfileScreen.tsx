@@ -3,6 +3,9 @@
 import { useState, useEffect } from 'react';
 import { useGameStore } from '@/store/gameStore';
 import { useWallet } from '@/components/MiniKitProvider';
+import { ScreenHeader } from '@/components/ScreenHeader';
+import { StreakTiles } from '@/components/StreakTiles';
+import { BellIcon, ChevronDownIcon } from '@/components/Icons';
 
 interface NotificationPreferences {
   notifications_enabled: boolean;
@@ -21,6 +24,40 @@ interface UserStats {
   longestStreak: number;
   hasStreakInsurance: boolean;
   rank: number | null;
+}
+
+const NOTIFICATION_TYPES: { key: keyof NotificationPreferences; label: string }[] = [
+  { key: 'notify_streak_risk', label: 'Streak reminders' },
+  { key: 'notify_achievements', label: 'Achievements' },
+  { key: 'notify_reminders', label: 'Daily reminders' },
+  { key: 'notify_results', label: 'Results and prizes' },
+];
+
+function Toggle({ label, isOn, disabled, onToggle }: {
+  label: string;
+  isOn: boolean;
+  disabled: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <div className="flex min-h-11 items-center justify-between">
+      <span>{label}</span>
+      <button
+        role="switch"
+        aria-checked={isOn}
+        aria-label={label}
+        disabled={disabled}
+        onClick={onToggle}
+        className={`relative h-8 w-[52px] shrink-0 rounded-full transition-colors ${isOn ? 'bg-primary' : 'bg-[#8b8579]'}`}
+      >
+        <span
+          className={`absolute top-[3px] left-[3px] h-[26px] w-[26px] rounded-full bg-white transition-transform duration-200 ${
+            isOn ? 'translate-x-5' : ''
+          }`}
+        />
+      </button>
+    </div>
+  );
 }
 
 export function ProfileScreen() {
@@ -175,253 +212,95 @@ export function ProfileScreen() {
     }
   };
 
+  const show = (value: string | number) => (isLoadingStats ? '...' : value);
+  const streak = userStats ? userStats.currentStreak : currentStreak;
+  const earnings = `$${stats.totalEarnings.toFixed(2)}`;
+  const earningsSize = earnings.length <= 6 ? '!text-[56px]' : earnings.length <= 7 ? '!text-[46px]' : '!text-[36px]';
+
+  const badges = [
+    streak >= 7 && '7-day streak',
+    stats.totalWins >= 10 && '10 wins',
+    stats.winRate >= 50 && '50%+ win rate',
+  ].filter((badge): badge is string => Boolean(badge));
+
   return (
-    <div className="flex flex-col min-h-full p-4 pb-24">
-      {/* Profile Header */}
-      <div className="text-center py-6">
-        <div className="w-20 h-20 bg-primary/20 rounded-full flex items-center justify-center mx-auto mb-3">
-          <span className="text-3xl">👤</span>
-        </div>
-        <h1 className="text-xl font-bold">@{displayUsername}</h1>
-        {signInError && <p className="text-xs text-accent mt-2">{signInError}</p>}
-      </div>
+    <div className="screen">
+      <ScreenHeader title={`@${displayUsername}`} />
+      {signInError && <p role="alert" className="text-center text-sm text-accent">{signInError}</p>}
 
-      {/* Streak Card */}
-      <div className="bg-card border border-border rounded-2xl p-4 mb-4">
-        <div className="flex items-center justify-between">
-          <div>
-            <p className="text-sm text-muted">Current Streak</p>
-            <p className="text-3xl font-bold streak-badge">
-              🔥 {isLoadingStats ? '...' : (stats.currentStreak ?? currentStreak)}
-            </p>
-          </div>
-          <div className="text-right">
-            <p className="text-sm text-muted">Best Streak</p>
-            <p className="text-2xl font-bold">
-              {isLoadingStats ? '...' : stats.longestStreak}
-            </p>
-          </div>
+      <div className="tile-board">
+        <div className="tile col-span-2 row-span-2">
+          <span className="text-[15px] font-semibold">Earned</span>
+          <strong className={`money !leading-tight !tracking-tighter ${earningsSize}`}>{show(earnings)}</strong>
         </div>
-        
-        {(stats.hasStreakInsurance || hasStreakInsurance) && (
-          <div className="mt-3 pt-3 border-t border-border">
-            <div className="flex items-center gap-2 text-success">
-              <span>🛡️</span>
-              <span className="text-sm">Streak Insurance Active</span>
-            </div>
-            <p className="text-xs text-muted mt-1">
-              If you lose tomorrow, you&apos;ll get 50% of your entry fee back
-            </p>
-          </div>
-        )}
-      </div>
-
-      {/* Stats Grid */}
-      <div className="grid grid-cols-2 gap-3 mb-4">
-        <div className="bg-card border border-border rounded-xl p-4">
-          <p className="text-2xl font-bold">
-            {isLoadingStats ? '...' : stats.totalGames}
-          </p>
-          <p className="text-xs text-muted">Games Played</p>
+        <div className="tile">
+          <strong>{show(stats.rank ? `#${stats.rank}` : '--')}</strong>
+          rank
         </div>
-        <div className="bg-card border border-border rounded-xl p-4">
-          <p className="text-2xl font-bold text-success">
-            {isLoadingStats ? '...' : stats.totalWins}
-          </p>
-          <p className="text-xs text-muted">Wins</p>
+        <div className="tile">
+          <strong>{show(`${stats.winRate}%`)}</strong>
+          win rate
         </div>
-        <div className="bg-card border border-border rounded-xl p-4">
-          <p className="text-2xl font-bold">
-            {isLoadingStats ? '...' : `${stats.winRate}%`}
-          </p>
-          <p className="text-xs text-muted">Win Rate</p>
+        <div className="tile">
+          <strong>{show(stats.totalGames)}</strong>
+          played
         </div>
-        <div className="bg-card border border-border rounded-xl p-4">
-          <p className="text-2xl font-bold text-primary">
-            {isLoadingStats ? '...' : `$${stats.totalEarnings.toFixed(2)}`}
-          </p>
-          <p className="text-xs text-muted">Total Earnings</p>
+        <div className="tile">
+          <strong>{show(stats.totalWins)}</strong>
+          won
+        </div>
+        <div className="tile">
+          <strong>{show(stats.longestStreak)}</strong>
+          best streak
         </div>
       </div>
 
-      {/* Leaderboard Position */}
-      <div className="bg-card border border-border rounded-2xl p-4 mb-4">
-        <div className="flex items-center justify-between">
-          <div>
-            <p className="text-sm text-muted">Global Rank</p>
-            <p className="text-2xl font-bold">
-              {isLoadingStats ? '...' : (stats.rank ? `#${stats.rank}` : 'Unranked')}
-            </p>
-          </div>
-          <div className="text-4xl">🏆</div>
-        </div>
-      </div>
+      <StreakTiles streak={streak} isInsured={stats.hasStreakInsurance || hasStreakInsurance} />
 
-      {/* Badges */}
-      <div className="bg-card border border-border rounded-2xl p-4 mb-4">
-        <h3 className="font-bold mb-3">Badges</h3>
-        <div className="flex flex-wrap gap-2">
-          {(stats.currentStreak ?? currentStreak) >= 7 && (
-            <div className="bg-primary/20 border border-primary/50 rounded-lg px-3 py-1 text-sm">
-              🔥 7-Day Streak
-            </div>
-          )}
-          {stats.totalWins >= 10 && (
-            <div className="bg-success/10 border border-success/30 rounded-lg px-3 py-1 text-sm">
-              🏆 10 Wins
-            </div>
-          )}
-          {stats.winRate >= 50 && (
-            <div className="bg-primary/10 border border-primary/30 rounded-lg px-3 py-1 text-sm">
-              📈 50%+ Win Rate
-            </div>
-          )}
-        </div>
-      </div>
+      {badges.length > 0 && (
+        <ul aria-label="Badges" className="flex flex-wrap justify-center gap-2">
+          {badges.map((badge) => (
+            <li key={badge} className="rounded-[10px] border-3 border-ink bg-amber px-3 py-1 text-sm font-bold text-ink">
+              {badge}
+            </li>
+          ))}
+        </ul>
+      )}
 
-      {/* Notification Settings */}
-      <div className="bg-card border border-border rounded-2xl p-4">
+      <div className="rounded-2xl border-3 border-ink bg-tile px-4 font-bold text-ink">
         <button
           onClick={() => setShowNotificationSettings(!showNotificationSettings)}
-          className="w-full flex items-center justify-between"
+          aria-expanded={showNotificationSettings}
+          className="flex h-14 w-full items-center gap-2.5"
         >
-          <div className="flex items-center gap-3">
-            <span className="text-2xl">🔔</span>
-            <div className="text-left">
-              <h3 className="font-bold">Notifications</h3>
-              <p className="text-xs text-muted">
-                {notificationPrefs.notifications_enabled ? 'Enabled' : 'Disabled'}
-              </p>
-            </div>
-          </div>
-          <svg 
-            className={`w-5 h-5 text-muted transition-transform ${showNotificationSettings ? 'rotate-180' : ''}`} 
-            fill="none" 
-            stroke="currentColor" 
-            viewBox="0 0 24 24"
-          >
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-          </svg>
+          <BellIcon />
+          Notifications
+          <span className="ml-auto text-sm font-medium text-ink-soft">
+            {notificationPrefs.notifications_enabled ? 'On' : 'Off'}
+          </span>
+          <span className={`transition-transform ${showNotificationSettings ? 'rotate-180' : ''}`}>
+            <ChevronDownIcon size={18} />
+          </span>
         </button>
 
         {showNotificationSettings && (
-          <div className="mt-4 pt-4 border-t border-border space-y-4">
-            {/* Master Toggle */}
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="font-medium">All Notifications</p>
-                <p className="text-xs text-muted">Master toggle</p>
-              </div>
-              <button
-                onClick={() => toggleNotificationPref('notifications_enabled')}
-                disabled={savingPrefs}
-                className={`relative w-11 h-6 rounded-full transition-colors shrink-0 ${
-                  notificationPrefs.notifications_enabled 
-                    ? 'bg-primary' 
-                    : 'bg-gray-300'
-                }`}
-              >
-                <span 
-                  className={`absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow-sm transition-transform duration-200 ${
-                    notificationPrefs.notifications_enabled ? 'translate-x-5' : 'translate-x-0'
-                  }`} 
+          <div className="border-t-2 border-tan py-2">
+            <Toggle
+              label="All notifications"
+              isOn={notificationPrefs.notifications_enabled}
+              disabled={savingPrefs}
+              onToggle={() => toggleNotificationPref('notifications_enabled')}
+            />
+            <div className={`font-medium ${notificationPrefs.notifications_enabled ? '' : 'pointer-events-none opacity-50'}`}>
+              {NOTIFICATION_TYPES.map(({ key, label }) => (
+                <Toggle
+                  key={key}
+                  label={label}
+                  isOn={notificationPrefs[key]}
+                  disabled={savingPrefs}
+                  onToggle={() => toggleNotificationPref(key)}
                 />
-              </button>
-            </div>
-
-            {/* Category Toggles */}
-            <div className={`space-y-4 ${!notificationPrefs.notifications_enabled ? 'opacity-50 pointer-events-none' : ''}`}>
-              {/* Streak Risk */}
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <span>🔥</span>
-                  <p className="text-sm">Streak reminders</p>
-                </div>
-                <button
-                  onClick={() => toggleNotificationPref('notify_streak_risk')}
-                  disabled={savingPrefs}
-                  className={`relative w-11 h-6 rounded-full transition-colors shrink-0 ${
-                    notificationPrefs.notify_streak_risk 
-                      ? 'bg-primary' 
-                      : 'bg-gray-300'
-                  }`}
-                >
-                  <span 
-                    className={`absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow-sm transition-transform duration-200 ${
-                      notificationPrefs.notify_streak_risk ? 'translate-x-5' : 'translate-x-0'
-                    }`} 
-                  />
-                </button>
-              </div>
-
-              {/* Achievements */}
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <span>🏆</span>
-                  <p className="text-sm">Achievements</p>
-                </div>
-                <button
-                  onClick={() => toggleNotificationPref('notify_achievements')}
-                  disabled={savingPrefs}
-                  className={`relative w-11 h-6 rounded-full transition-colors shrink-0 ${
-                    notificationPrefs.notify_achievements 
-                      ? 'bg-primary' 
-                      : 'bg-gray-300'
-                  }`}
-                >
-                  <span 
-                    className={`absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow-sm transition-transform duration-200 ${
-                      notificationPrefs.notify_achievements ? 'translate-x-5' : 'translate-x-0'
-                    }`} 
-                  />
-                </button>
-              </div>
-
-              {/* Reminders */}
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <span>⏰</span>
-                  <p className="text-sm">Daily reminders</p>
-                </div>
-                <button
-                  onClick={() => toggleNotificationPref('notify_reminders')}
-                  disabled={savingPrefs}
-                  className={`relative w-11 h-6 rounded-full transition-colors shrink-0 ${
-                    notificationPrefs.notify_reminders 
-                      ? 'bg-primary' 
-                      : 'bg-gray-300'
-                  }`}
-                >
-                  <span 
-                    className={`absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow-sm transition-transform duration-200 ${
-                      notificationPrefs.notify_reminders ? 'translate-x-5' : 'translate-x-0'
-                    }`} 
-                  />
-                </button>
-              </div>
-
-              {/* Results */}
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <span>💰</span>
-                  <p className="text-sm">Results & prizes</p>
-                </div>
-                <button
-                  onClick={() => toggleNotificationPref('notify_results')}
-                  disabled={savingPrefs}
-                  className={`relative w-11 h-6 rounded-full transition-colors shrink-0 ${
-                    notificationPrefs.notify_results 
-                      ? 'bg-primary' 
-                      : 'bg-gray-300'
-                  }`}
-                >
-                  <span 
-                    className={`absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow-sm transition-transform duration-200 ${
-                      notificationPrefs.notify_results ? 'translate-x-5' : 'translate-x-0'
-                    }`} 
-                  />
-                </button>
-              </div>
+              ))}
             </div>
           </div>
         )}

@@ -2,36 +2,32 @@
 
 import { useGameStore } from '@/store/gameStore';
 import { AppScreen } from '@/types';
+import { HomeIcon, ProfileIcon, PuzzleIcon, RanksIcon } from './Icons';
 
-const navItems: { id: AppScreen; label: string; icon: string }[] = [
-  { id: 'home', label: 'Home', icon: '🏠' },
-  { id: 'puzzle', label: 'Play', icon: '🧩' },
-  { id: 'leaderboard', label: 'Ranks', icon: '🏆' },
-  { id: 'profile', label: 'Profile', icon: '👤' },
+const navItems: { id: AppScreen; label: string; Icon: typeof HomeIcon }[] = [
+  { id: 'home', label: 'Home', Icon: HomeIcon },
+  { id: 'puzzle', label: 'Play', Icon: PuzzleIcon },
+  { id: 'leaderboard', label: 'Ranks', Icon: RanksIcon },
+  { id: 'profile', label: 'Profile', Icon: ProfileIcon },
 ];
 
 export function BottomNav() {
   const { currentScreen, setScreen } = useGameStore();
-
-  const handleNavClick = (screen: AppScreen) => {
-    setScreen(screen);
-  };
+  const activeScreen = currentScreen === 'results' ? 'puzzle' : currentScreen;
 
   return (
     <nav className="bottom-nav">
-      <div className="flex justify-around items-center py-2">
-        {navItems.map((item) => (
-          <button
-            key={item.id}
-            onClick={() => handleNavClick(item.id)}
-            className={`nav-item flex-1 ${currentScreen === item.id ? 'active' : ''}`}
-          >
-            <span className="text-2xl">{item.icon}</span>
-            <span className="text-xs mt-1">{item.label}</span>
-          </button>
-        ))}
-      </div>
+      {navItems.map(({ id, label, Icon }) => (
+        <button
+          key={id}
+          onClick={() => setScreen(id)}
+          aria-current={activeScreen === id ? 'page' : undefined}
+          className="nav-item"
+        >
+          <Icon />
+          <span>{label}</span>
+        </button>
+      ))}
     </nav>
   );
 }
-
