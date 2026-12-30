@@ -11,7 +11,7 @@ import { useWallet } from './MiniKitProvider';
 import { useEffect } from 'react';
 
 export function App() {
-  const { currentScreen, gameStatus, setUserInfo } = useGameStore();
+  const { currentScreen, gameStatus, puzzle, setUserInfo } = useGameStore();
   const { user, username } = useWallet();
 
   // Initialize user info from MiniKit when available
@@ -43,7 +43,8 @@ export function App() {
     }
   };
 
-  const isInGame = currentScreen === 'puzzle' && gameStatus !== 'not_started';
+  const isInGame =
+    currentScreen === 'puzzle' && puzzle !== null && gameStatus !== 'not_started' && gameStatus !== 'paying';
 
   return (
     <div className="mobile-frame">

@@ -1,7 +1,7 @@
 'use client';
 
 import { useGameStore } from '@/store/gameStore';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { payRevealFee } from '@/lib/worldcoin';
 import { useWallet } from '@/components/MiniKitProvider';
 import { PaymentSheet } from './PaymentSheet';
@@ -40,9 +40,11 @@ export function NumberPad({ onSubmit, isSubmitting }: NumberPadProps) {
   const [showHintConfirm, setShowHintConfirm] = useState(false);
   const [isProcessingReveal, setIsProcessingReveal] = useState(false);
   const [revealError, setRevealError] = useState<string | null>(null);
+  const pendingChecks = useRef(0);
   const [isValidating, setIsValidating] = useState(false);
 
-  const isDisabled = !selectedCell || gameLocked || gameStatus === 'won';
+  const isBoardFrozen = gameLocked || isSubmitting || gameStatus === 'won';
+  const isDisabled = !selectedCell || isBoardFrozen;
   
   // Check if selected cell already has a value (reveal would be useless)
   const selectedCellHasValue = selectedCell && puzzle 
@@ -59,15 +61,19 @@ export function NumberPad({ onSubmit, isSubmitting }: NumberPadProps) {
 
   const handleNumber = async (num: number) => {
     // A number on the board is already checked, so typing over it could only cost a life
-    if (isDisabled || isValidating || (selectedCellHasValue && !isSelectedCellWrong)) return;
+    if (isDisabled || (selectedCellHasValue && !isSelectedCellWrong)) return;
 
     if (notesMode) {
       setNumber(num);
       return;
     }
 
+    pendingChecks.current += 1;
     setIsValidating(true);
     const { correct } = await setNumberWithValidation(num);
+    pendingChecks.current -= 1;
+    if (pendingChecks.current > 0) return;
+
     setIsValidating(false);
     if (correct && isBoardComplete()) onSubmit();
   };
@@ -163,7 +169,7 @@ export function NumberPad({ onSubmit, isSubmitting }: NumberPadProps) {
       <div className="grid gap-y-[13px]">
         <button
           onClick={undo}
-          disabled={gameLocked}
+          disabled={isBoardFrozen}
           className="key pad-key flex flex-col items-center justify-center bg-tan text-xs text-ink"
         >
           <UndoIcon />
@@ -193,7 +199,7 @@ export function NumberPad({ onSubmit, isSubmitting }: NumberPadProps) {
         <button
           onClick={onSubmit}
           disabled={isSubmitting || isValidating || gameStatus === 'won'}
-          className="key col-span-4 h-[52px] bg-primary text-base text-white"
+          className="key col-span-4 h-[52px] bg-primary text-base text-white disabled:!opacity-100"
         >
           {gameStatus === 'won' ? 'Solved!' : isSubmitting || isValidating ? 'Checking...' : 'Submit solution'}
         </button>

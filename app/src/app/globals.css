@@ -160,6 +160,10 @@ body {
   transition: transform 0.08s, box-shadow 0.08s;
 }
 
+.key:disabled {
+  opacity: 0.5;
+}
+
 .key:active:not(:disabled) {
   transform: translateY(5px);
   box-shadow: none;
@@ -313,6 +317,7 @@ body {
   background: var(--tan);
   color: #8d8168;
   box-shadow: none;
+  opacity: 1;
   transform: translateY(5px);
 }
 

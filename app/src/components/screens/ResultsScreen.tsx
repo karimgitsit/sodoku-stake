@@ -75,6 +75,7 @@ export function ResultsScreen() {
     }
   };
 
+  const solveTime = solveTimeSeconds !== null ? formatSolveTime(solveTimeSeconds) : null;
   const title = !resultsReady ? 'Nice work' : isWinner ? 'You won!' : 'Better luck tomorrow';
 
   return (
@@ -82,17 +83,15 @@ export function ResultsScreen() {
       <ScreenHeader title={title} />
 
       {isWinner && (
-        <div className="tile-board" role="img" aria-label="Solved">
+        <div className="tile-board" role="img" aria-label={solveTime ? `Solved in ${solveTime}` : 'Solved'}>
           {[...'SOLVED'].map((letter) => (
             <div key={letter} className="tile">
               <strong className="money !text-[76px]">{letter}</strong>
             </div>
           ))}
           <div className="tile col-span-3">
-            <strong className="!text-[42px]">
-              {solveTimeSeconds !== null ? formatSolveTime(solveTimeSeconds) : 'Done'}
-            </strong>
-            {solveTimeSeconds !== null ? 'your time' : 'puzzle complete'}
+            <strong className="!text-[42px]">{solveTime ?? 'Done'}</strong>
+            {solveTime ? 'your time' : 'puzzle complete'}
           </div>
         </div>
       )}

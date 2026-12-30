@@ -14,6 +14,7 @@ const SOLVED_BOARD_SHOWN_MS = 2000;
 
 export function PuzzleScreen() {
   const { 
+    puzzle,
     startTime, 
     gameStatus, 
     setScreen,
@@ -143,12 +144,14 @@ export function PuzzleScreen() {
     return () => clearTimeout(timer);
   }, [submitError]);
 
-  if (gameStatus === 'not_started') {
+  if (!puzzle || gameStatus === 'not_started' || gameStatus === 'paying') {
     return (
       <div className="screen">
         <div className="m-auto text-center">
           <p className="mb-5 text-ink-soft">
-            {lastMistakeMessage || 'No active puzzle. Go to Home to start playing!'}
+            {gameStatus === 'paying'
+              ? 'Getting your puzzle ready...'
+              : lastMistakeMessage || 'No active puzzle. Go to Home to start playing!'}
           </p>
           <button onClick={() => setScreen('home')} className="key h-14 bg-primary px-8 text-lg text-white">
             Go to Home
@@ -163,15 +166,6 @@ export function PuzzleScreen() {
 
   return (
     <div className="screen !gap-3.5 !px-0 !pb-[calc(env(safe-area-inset-bottom)+22px)]">
-      {message && (
-        <p
-          role="alert"
-          className="pointer-events-none absolute inset-x-3 top-[calc(env(safe-area-inset-top)+12px)] z-10 animate-[fade_0.2s] rounded-[14px] border-3 border-ink bg-tile px-4 py-3 text-center text-sm font-bold text-ink"
-        >
-          {message}
-        </p>
-      )}
-
       {gameLocked && (
         <PaymentSheet
           title="Out of lives"
@@ -186,7 +180,7 @@ export function PuzzleScreen() {
         />
       )}
 
-      <header className="grid grid-cols-3 items-center px-4">
+      <header className="relative grid grid-cols-3 items-center px-4">
         <button
           onClick={() => setScreen('home')}
           aria-label="Leave puzzle"
@@ -200,6 +194,14 @@ export function PuzzleScreen() {
             <HeartIcon key={i} filled={i < livesLeft} />
           ))}
         </div>
+        {message && (
+          <p
+            role="alert"
+            className="pointer-events-none absolute inset-x-3 top-full z-10 mt-2 animate-[fade_0.2s] rounded-[14px] border-3 border-ink bg-tile px-4 py-2.5 text-center text-sm font-bold text-ink"
+          >
+            {message}
+          </p>
+        )}
       </header>
 
       <SudokuGrid />
