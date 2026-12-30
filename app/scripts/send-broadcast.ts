@@ -39,7 +39,7 @@ const CURRENT_DIR =
 
 export const DEFAULT_BROADCAST_TITLE = '🧩 Redesigned! Play to win';
 export const DEFAULT_BROADCAST_MESSAGE =
-  "Sodoku Stake has been redesigned and improved with a cleaner board and bigger keys. Solve today's puzzle before midnight UTC to win a share of today's USDC prize pool!";
+  "Sodoku Stake has been redesigned and improved. Solve today's puzzle before midnight UTC to win USDC!";
 export const DEFAULT_BROADCAST_PATH = '/';
 
 interface CliOptions {
