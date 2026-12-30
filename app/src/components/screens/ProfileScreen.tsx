@@ -6,6 +6,11 @@ import { useWallet } from '@/components/MiniKitProvider';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { StreakTiles } from '@/components/StreakTiles';
 import { BellIcon, ChevronDownIcon } from '@/components/Icons';
+import {
+  getWorldNotificationPermission,
+  requestWorldNotificationPermission,
+  type WorldNotificationPermissionState,
+} from '@/lib/worldcoin';
 
 interface NotificationPreferences {
   notifications_enabled: boolean;
@@ -84,6 +89,20 @@ export function ProfileScreen() {
     notify_results: true,
   });
   const [savingPrefs, setSavingPrefs] = useState(false);
+  const [worldNotifPerm, setWorldNotifPerm] = useState<WorldNotificationPermissionState>('unknown');
+  const [requestingWorldNotifs, setRequestingWorldNotifs] = useState(false);
+  const [worldNotifMessage, setWorldNotifMessage] = useState<string | null>(null);
+
+  // Check World App's OS/mini-app notification permission state
+  useEffect(() => {
+    let cancelled = false;
+    getWorldNotificationPermission().then((state) => {
+      if (!cancelled) setWorldNotifPerm(state);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Use fetched stats or defaults
   const stats = userStats || {
@@ -170,6 +189,23 @@ export function ProfileScreen() {
     fetchNotificationPrefs();
   }, [resolvedUserId]);
 
+  const handleEnableWorldNotifications = async () => {
+    setRequestingWorldNotifs(true);
+    setWorldNotifMessage(null);
+    try {
+      const result = await requestWorldNotificationPermission();
+      if (result.granted) {
+        setWorldNotifPerm('granted');
+        setWorldNotifMessage('World App notifications are enabled.');
+      } else if (result.message) {
+        setWorldNotifMessage(result.message);
+      }
+      return result.granted;
+    } finally {
+      setRequestingWorldNotifs(false);
+    }
+  };
+
   // Toggle a notification preference
   const toggleNotificationPref = async (key: keyof NotificationPreferences) => {
     const newValue = !notificationPrefs[key];
@@ -187,6 +223,11 @@ export function ProfileScreen() {
     // If enabling a category, ensure master is on
     if (key !== 'notifications_enabled' && newValue) {
       newPrefs.notifications_enabled = true;
+    }
+
+    // If enabling notifications while World App permission is denied, prompt World App
+    if (newValue && worldNotifPerm === 'denied') {
+      await handleEnableWorldNotifications();
     }
     
     setNotificationPrefs(newPrefs);
@@ -276,7 +317,11 @@ export function ProfileScreen() {
           <BellIcon />
           Notifications
           <span className="ml-auto text-sm font-medium text-ink-soft">
-            {notificationPrefs.notifications_enabled ? 'On' : 'Off'}
+            {worldNotifPerm === 'denied'
+              ? 'Off in World App'
+              : notificationPrefs.notifications_enabled
+                ? 'On'
+                : 'Off'}
           </span>
           <span className={`transition-transform ${showNotificationSettings ? 'rotate-180' : ''}`}>
             <ChevronDownIcon size={18} />
@@ -285,6 +330,23 @@ export function ProfileScreen() {
 
         {showNotificationSettings && (
           <div className="border-t-2 border-tan py-2">
+            {worldNotifPerm === 'denied' && (
+              <div className="mb-2 border-b-2 border-tan pb-3 pt-1">
+                <p className="mb-2.5 text-sm font-medium text-ink-soft">
+                  Allow notifications in World App to receive prize alerts and reminders.
+                </p>
+                <button
+                  onClick={handleEnableWorldNotifications}
+                  disabled={requestingWorldNotifs}
+                  className="key h-11 w-full bg-primary text-sm text-white"
+                >
+                  {requestingWorldNotifs ? 'Opening World App...' : 'Allow in World App'}
+                </button>
+              </div>
+            )}
+            {worldNotifMessage && (
+              <p className="py-1.5 text-xs font-medium text-ink-soft">{worldNotifMessage}</p>
+            )}
             <Toggle
               label="All notifications"
               isOn={notificationPrefs.notifications_enabled}

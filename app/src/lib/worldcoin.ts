@@ -14,7 +14,7 @@
  */
 
 import { MiniKit } from '@worldcoin/minikit-js';
-import { Tokens, tokenToDecimals } from '@worldcoin/minikit-js/commands';
+import { Permission, Tokens, tokenToDecimals } from '@worldcoin/minikit-js/commands';
 import { getPersistedUserId } from '@/store/gameStore';
 
 // =============================================================================
@@ -276,7 +276,130 @@ function getSignInErrorMessage(error: unknown): string {
 }
 
 function getErrorCode(error: unknown): string | undefined {
-  return (error as { code?: string } | null)?.code;
+  const err = error as { error_code?: string; code?: string } | null;
+  return err?.error_code || err?.code;
+}
+
+// =============================================================================
+// NOTIFICATION PERMISSIONS
+// =============================================================================
+
+export type WorldNotificationPermissionState = 'granted' | 'denied' | 'unknown';
+
+export type RequestNotificationPermissionStatus =
+  | 'granted'
+  | 'already_granted'
+  | 'user_rejected'
+  | 'already_requested'
+  | 'permission_disabled'
+  | 'unsupported'
+  | 'unavailable'
+  | 'error';
+
+export interface RequestNotificationPermissionResult {
+  granted: boolean;
+  status: RequestNotificationPermissionStatus;
+  message?: string;
+}
+
+/**
+ * Reads the user's current World App notification permission for this mini app.
+ * Returns 'unknown' outside World App or on older World App versions.
+ */
+export async function getWorldNotificationPermission(): Promise<WorldNotificationPermissionState> {
+  if (typeof window === 'undefined') return 'unknown';
+  if (!MiniKit.isInstalled()) {
+    MiniKit.install(APP_ID);
+  }
+  if (!MiniKit.isInstalled()) return 'unknown';
+
+  try {
+    const result = await MiniKit.getPermissions();
+    if (result.executedWith !== 'minikit') return 'unknown';
+    const notifications = result.data.permissions?.notifications;
+    if (notifications === true) return 'granted';
+    if (notifications === false) return 'denied';
+    return 'unknown';
+  } catch (error) {
+    console.warn('[Notifications] getPermissions unavailable:', error);
+    return 'unknown';
+  }
+}
+
+/**
+ * Prompts the user inside World App to allow push notifications for this mini app.
+ * Handles all MiniKit v2 permission error codes gracefully.
+ */
+export async function requestWorldNotificationPermission(): Promise<RequestNotificationPermissionResult> {
+  if (typeof window === 'undefined') {
+    return { granted: false, status: 'unavailable' };
+  }
+  if (!MiniKit.isInstalled()) {
+    MiniKit.install(APP_ID);
+  }
+  if (!MiniKit.isInstalled()) {
+    return {
+      granted: false,
+      status: 'unavailable',
+      message: 'Open Sodoku Stake in World App to enable notifications.',
+    };
+  }
+
+  try {
+    const result = await MiniKit.requestPermission({
+      permission: Permission.Notifications,
+    });
+    if (result.executedWith === 'minikit' && result.data.status === 'success') {
+      return { granted: true, status: 'granted' };
+    }
+    return {
+      granted: false,
+      status: 'error',
+      message: 'Could not enable notifications. Please try again.',
+    };
+  } catch (error) {
+    const code = getErrorCode(error);
+    if (code === 'already_granted') {
+      return { granted: true, status: 'already_granted' };
+    }
+    if (code === 'user_rejected') {
+      return {
+        granted: false,
+        status: 'user_rejected',
+        message: 'You can turn notifications on anytime in Profile.',
+      };
+    }
+    if (code === 'already_requested') {
+      return {
+        granted: false,
+        status: 'already_requested',
+        message: 'Enable notifications for Sodoku Stake in World App Settings.',
+      };
+    }
+    if (code === 'permission_disabled') {
+      return {
+        granted: false,
+        status: 'permission_disabled',
+        message: 'Notifications are disabled in World App Settings.',
+      };
+    }
+    if (
+      code === 'unsupported_permission' ||
+      (error instanceof Error && error.name === 'CommandUnavailableError')
+    ) {
+      return {
+        granted: false,
+        status: 'unsupported',
+        message: 'Update World App to enable notifications.',
+      };
+    }
+    console.warn('[Notifications] requestPermission failed:', error);
+    return {
+      granted: false,
+      status: 'error',
+      message: 'Could not enable notifications. Please try again.',
+    };
+  }
 }
 
 // =============================================================================

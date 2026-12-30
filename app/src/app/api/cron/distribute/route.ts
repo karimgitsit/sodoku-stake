@@ -12,6 +12,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { ethers } from 'ethers';
 import { createClient } from '@supabase/supabase-js';
+import { sendToWorldApp } from '@/lib/notifications';
 
 export const maxDuration = 300;
 
@@ -48,9 +49,6 @@ const LAST_BROADCAST_MS = maxDuration * 1000 - SETTLE_TIMEOUT_MS - 15_000;
 // How far back to look for winners an earlier run left unpaid.
 const LOOKBACK_DAYS = 7;
 const ENTRY_COLUMNS = 'id, puzzle_id, status, user_id, puzzle_date, prize_amount, refund_amount, prize_transaction_hash, streak_insurance_applied, extra_lives_purchased, users!inner(username, wallet_address, current_streak, has_streak_insurance, referred_by)';
-
-// Notification API
-const NOTIFICATION_API_URL = 'https://developer.worldcoin.org/api/v2/minikit/send-notification';
 
 // =============================================================================
 // TYPES
@@ -208,31 +206,18 @@ async function sendPrizeNotification(
   username: string,
   prizeAmount: number
 ): Promise<boolean> {
-  const apiKey = process.env.WORLD_API_KEY || process.env.DEV_PORTAL_API_KEY;
-  const appId = process.env.NEXT_PUBLIC_APP_ID;
-  
-  if (!apiKey || !appId) return false;
-  
-  try {
-    const response = await fetch(NOTIFICATION_API_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        app_id: appId,
-        wallet_addresses: [walletAddress],
-        title: '💸 Prize sent!',
-        message: `${username || 'Hey'}, $${prizeAmount.toFixed(2)} USDC is on its way to your wallet. Congrats!`,
-        mini_app_path: '/?screen=profile',
-      }),
-    });
-    
-    return response.ok;
-  } catch {
-    return false;
+  const result = await sendToWorldApp(
+    walletAddress,
+    '💸 Prize sent!',
+    `${username || 'Hey'}, $${prizeAmount.toFixed(2)} USDC is on its way to your wallet. Congrats!`,
+    '/?screen=profile'
+  );
+
+  if (!result.success && result.error) {
+    console.warn(`[Distribute] Prize notification not delivered: ${result.error}`);
   }
+
+  return result.success;
 }
 
 // =============================================================================

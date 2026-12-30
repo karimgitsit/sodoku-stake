@@ -3,7 +3,12 @@
 import { useGameStore } from '@/store/gameStore';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { StreakTiles } from '@/components/StreakTiles';
-import { ShareIcon } from '@/components/Icons';
+import { BellIcon, ShareIcon } from '@/components/Icons';
+import {
+  getWorldNotificationPermission,
+  requestWorldNotificationPermission,
+  type WorldNotificationPermissionState,
+} from '@/lib/worldcoin';
 import { useEffect, useState } from 'react';
 
 function formatSolveTime(seconds: number): string {
@@ -23,6 +28,35 @@ export function ResultsScreen() {
 
   const [timeRemaining, setTimeRemaining] = useState('');
   const [resultsReady, setResultsReady] = useState(false);
+  const [worldNotifPerm, setWorldNotifPerm] = useState<WorldNotificationPermissionState>('unknown');
+  const [requestingNotifs, setRequestingNotifs] = useState(false);
+  const [notifFeedback, setNotifFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    getWorldNotificationPermission().then((state) => {
+      if (!cancelled) setWorldNotifPerm(state);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleEnableNotifications = async () => {
+    setRequestingNotifs(true);
+    setNotifFeedback(null);
+    try {
+      const result = await requestWorldNotificationPermission();
+      if (result.granted) {
+        setWorldNotifPerm('granted');
+        setNotifFeedback("Notifications are on. We'll ping you when payouts drop.");
+      } else if (result.message) {
+        setNotifFeedback(result.message);
+      }
+    } finally {
+      setRequestingNotifs(false);
+    }
+  };
 
   useEffect(() => {
     const updateTimer = () => {
@@ -100,7 +134,9 @@ export function ResultsScreen() {
         {!resultsReady ? (
           <>
             <strong className="block text-[34px] leading-tight tracking-tight text-foreground">{timeRemaining}</strong>
-            until the pool is split and sent to your wallet. We&apos;ll notify you.
+            {worldNotifPerm === 'denied'
+              ? 'until the pool is split and sent to your wallet.'
+              : "until the pool is split and sent to your wallet. We'll notify you."}
           </>
         ) : isWinner ? (
           'Your share of the prize pool is sent to your wallet automatically. Check your Profile for your updated earnings.'
@@ -110,6 +146,26 @@ export function ResultsScreen() {
           "The puzzle has closed. There's a new one waiting."
         )}
       </div>
+
+      {!resultsReady && worldNotifPerm === 'denied' && (
+        <div className="space-y-2">
+          <button
+            onClick={handleEnableNotifications}
+            disabled={requestingNotifs}
+            className="key flex h-12 w-full items-center justify-center gap-2 bg-tile text-[15px] text-ink"
+          >
+            <BellIcon />
+            {requestingNotifs ? 'Opening World App...' : 'Notify me when prizes drop'}
+          </button>
+          {notifFeedback && (
+            <p className="text-center text-xs font-medium text-ink-soft">{notifFeedback}</p>
+          )}
+        </div>
+      )}
+
+      {notifFeedback && worldNotifPerm === 'granted' && (
+        <p className="text-center text-xs font-medium text-ink-soft">{notifFeedback}</p>
+      )}
 
       <StreakTiles streak={currentStreak} isInsured={hasStreakInsurance} />
 

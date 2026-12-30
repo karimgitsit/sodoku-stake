@@ -22,10 +22,10 @@ async function testNotificationSystem() {
   // 1. Check environment variables
   console.log('\n📋 1. ENVIRONMENT VARIABLES CHECK\n');
   
+  const apiKey = WORLD_API_KEY || DEV_PORTAL_API_KEY;
   const checks = [
     { name: 'NEXT_PUBLIC_APP_ID', value: APP_ID, required: true },
-    { name: 'WORLD_API_KEY', value: WORLD_API_KEY, required: true },
-    { name: 'DEV_PORTAL_API_KEY', value: DEV_PORTAL_API_KEY, required: false },
+    { name: 'WORLD_API_KEY or DEV_PORTAL_API_KEY', value: apiKey, required: true },
     { name: 'CRON_SECRET', value: process.env.CRON_SECRET, required: true },
     { name: 'NEXT_PUBLIC_SUPABASE_URL', value: process.env.NEXT_PUBLIC_SUPABASE_URL, required: true },
     { name: 'SUPABASE_SERVICE_ROLE_KEY', value: process.env.SUPABASE_SERVICE_ROLE_KEY, required: true },
@@ -54,7 +54,7 @@ async function testNotificationSystem() {
   // 2. Test API connectivity
   console.log('\n📡 2. API CONNECTIVITY TEST\n');
   
-  const apiKey = WORLD_API_KEY || DEV_PORTAL_API_KEY;
+  const miniAppPath = `worldapp://mini-app?app_id=${encodeURIComponent(APP_ID!)}`;
   if (!apiKey) {
     console.log('   ❌ No API key available for testing');
   } else {
@@ -74,7 +74,7 @@ async function testNotificationSystem() {
           wallet_addresses: [testWallet],
           title: 'Test Notification',
           message: 'This is a test from the diagnostic script.',
-          mini_app_path: '/',
+          mini_app_path: miniAppPath,
         }),
       });
 
@@ -182,16 +182,33 @@ async function testNotificationSystem() {
           wallet_addresses: [testWallet],
           title: '🧪 Test Notification',
           message: 'If you see this, notifications are working!',
-          mini_app_path: '/',
+          mini_app_path: miniAppPath,
         }),
       });
 
       const result = await response.text();
       
       if (response.ok) {
-        console.log('   ✅ Notification sent successfully!');
-        console.log(`   Response: ${result}`);
-        console.log('\n   Check your World App - you should receive the notification shortly.');
+        let delivered = true;
+        let reason: string | undefined;
+        try {
+          const parsed = JSON.parse(result) as { success?: boolean; result?: Array<{ sent?: boolean; reason?: string }> };
+          if (parsed.success === false || parsed.result?.[0]?.sent === false) {
+            delivered = false;
+            reason = parsed.result?.[0]?.reason;
+          }
+        } catch {
+          // Non-JSON response
+        }
+
+        if (delivered) {
+          console.log('   ✅ Notification sent successfully!');
+          console.log(`   Response: ${result}`);
+          console.log('\n   Check your World App - you should receive the notification shortly.');
+        } else {
+          console.log(`   ⚠️  API returned 200, but notification was NOT delivered (${reason || 'unknown reason'})`);
+          console.log(`   Response: ${result}`);
+        }
       } else {
         console.log(`   ❌ Failed to send: ${response.status} ${response.statusText}`);
         console.log(`   Response: ${result}`);
