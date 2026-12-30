@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { NextResponse, type NextRequest } from 'next/server';
 import { createPublicClient, http } from 'viem';
 import { worldchain } from 'viem/chains';
-import { verifySiweMessage } from '@worldcoin/minikit-js/siwe';
+import { parseSiweMessage, verifySiweMessage } from '@worldcoin/minikit-js/siwe';
 import { getOrCreateUser, getUserById } from '@/lib/db';
 import { getServerClient } from '@/lib/supabase';
 import type { User } from '@/types/database';
@@ -72,18 +72,28 @@ export function toPublicUser(user: User) {
   return { id: user.id, username: user.username, walletAddress: user.wallet_address };
 }
 
+function matchesAllowedHost(domain: string, host: string | null, forwardedHost?: string | null): boolean {
+  const normalizedDomain = domain.replace(/^https?:\/\//, '').toLowerCase();
+  const allowed = [host, forwardedHost?.split(',')[0]?.trim()]
+    .filter((value): value is string => Boolean(value))
+    .map((value) => value.toLowerCase());
+  return allowed.includes(normalizedDomain);
+}
+
 export async function verifyWalletSignature(
   payload: { address: string; message: string; signature: string },
   nonce: string,
-  host: string | null
+  host: string | null,
+  forwardedHost?: string | null
 ): Promise<boolean> {
   if (!WALLET_ADDRESS.test(payload.address)) return false;
 
+  const client = createPublicClient({
+    chain: worldchain,
+    transport: http(process.env.WORLD_CHAIN_RPC_URL, { timeout: 10_000, retryCount: 2 }),
+  });
+
   try {
-    const client = createPublicClient({
-      chain: worldchain,
-      transport: http(process.env.WORLD_CHAIN_RPC_URL, { timeout: 5_000, retryCount: 1 }),
-    });
     const { isValid, siweMessageData } = await verifySiweMessage(
       payload,
       nonce,
@@ -92,17 +102,45 @@ export async function verifyWalletSignature(
       client
     );
     // verifySiweMessage ignores the domain, so a signature given to another site would pass without this.
-    return isValid && siweMessageData.domain.replace(/^https?:\/\//, '') === host;
+    if (isValid && matchesAllowedHost(siweMessageData.domain, host, forwardedHost)) {
+      return true;
+    }
+  } catch (error) {
+    console.warn('[Auth] verifySiweMessage failed, trying ERC-6492 fallback:', error);
+  }
+
+  // Fallback via viem verifyMessage supports counterfactual (ERC-6492) smart wallets
+  // that have not yet been deployed on World Chain.
+  try {
+    const siwe = parseSiweMessage(payload.message);
+    if (siwe.nonce !== nonce) return false;
+    if (siwe.expiration_time && new Date(siwe.expiration_time) < new Date()) return false;
+    if (siwe.not_before && new Date(siwe.not_before) > new Date()) return false;
+    if (siwe.address && siwe.address.toLowerCase() !== payload.address.toLowerCase()) return false;
+    if (!matchesAllowedHost(siwe.domain, host, forwardedHost)) return false;
+
+    return await client.verifyMessage({
+      address: payload.address as `0x${string}`,
+      message: payload.message,
+      signature: payload.signature as `0x${string}`,
+    });
   } catch (error) {
     console.warn('[Auth] Wallet signature rejected:', error);
     return false;
   }
 }
 
-export async function getUserForWallet(address: string, previousUserId?: unknown): Promise<User> {
+export async function getUserForWallet(
+  address: string,
+  previousUserId?: unknown,
+  username?: unknown
+): Promise<User> {
   if (!WALLET_ADDRESS.test(address)) {
     throw new Error('Invalid wallet address');
   }
+
+  const cleanUsername =
+    typeof username === 'string' && username.trim().length > 0 ? username.trim() : undefined;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const db = getServerClient() as any;
@@ -118,13 +156,30 @@ export async function getUserForWallet(address: string, previousUserId?: unknown
     if (error) {
       throw new Error(`Wallet lookup failed: ${error.message}`);
     }
-    if (data.length > 0) return data[0] as User;
+    if (data.length > 0) {
+      const existing = data[0] as User;
+      if (cleanUsername && !existing.username) {
+        const { data: updated } = await db
+          .from('users')
+          .update({ username: cleanUsername, updated_at: new Date().toISOString() })
+          .eq('id', existing.id)
+          .select('*')
+          .maybeSingle();
+        if (updated) return updated as User;
+      }
+      return existing;
+    }
 
     // Players whose wallet was never saved are recognised by the World ID hash the old app kept on their phone.
     if (typeof previousUserId === 'string' && previousUserId) {
+      const linkPatch: Record<string, string> = {
+        wallet_address: address.toLowerCase(),
+        updated_at: new Date().toISOString(),
+      };
+      if (cleanUsername) linkPatch.username = cleanUsername;
       const { data: linked, error: linkError } = await db
         .from('users')
-        .update({ wallet_address: address.toLowerCase(), updated_at: new Date().toISOString() })
+        .update(linkPatch)
         .eq('world_id_hash', previousUserId)
         .is('wallet_address', null)
         .select('*');
@@ -136,5 +191,5 @@ export async function getUserForWallet(address: string, previousUserId?: unknown
   }
 
   const wallet = address.toLowerCase();
-  return getOrCreateUser(`wallet:${wallet}`, undefined, wallet);
+  return getOrCreateUser(`wallet:${wallet}`, cleanUsername, wallet);
 }

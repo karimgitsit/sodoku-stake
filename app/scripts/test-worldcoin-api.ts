@@ -92,18 +92,27 @@ async function testApi() {
     console.log('\n✅ API Response (parsed):');
     console.log(JSON.stringify(data, null, 2));
 
-    console.log('\n📋 Key Fields:');
-    console.log(`   transaction_id: ${data.transaction_id || '❌ MISSING'}`);
-    console.log(`   status: ${data.status || '❌ MISSING'}`);
-    console.log(`   from_address: ${data.from_address || '❌ MISSING'}`);
-    console.log(`   to_address: ${data.to_address || '❌ MISSING'}`);
-    console.log(`   token_amount: ${data.token_amount || '❌ MISSING'}`);
+    const txId = data.transactionId ?? data.transaction_id;
+    const txStatus = data.transactionStatus ?? data.transaction_status ?? data.status;
+    const fromAddr = data.fromWalletAddress ?? data.from ?? data.from_address;
+    const toAddr = data.recipientAddress ?? data.to ?? data.to_address;
+    const token = data.inputToken ?? data.token;
+    const tokenAmount = data.inputTokenAmount ?? data.token_amount;
 
-    if (data.from_address) {
-      console.log('\n✅ SUCCESS: API returns from_address!');
+    console.log('\n📋 Key Fields:');
+    console.log(`   transactionId: ${txId || '❌ MISSING'}`);
+    console.log(`   reference: ${data.reference ?? data.referenceId ?? '❌ MISSING'}`);
+    console.log(`   transactionStatus: ${txStatus || '❌ MISSING'}`);
+    console.log(`   fromWalletAddress: ${fromAddr || '❌ MISSING'}`);
+    console.log(`   recipientAddress: ${toAddr || '❌ MISSING'}`);
+    console.log(`   inputToken: ${token || '❌ MISSING'}`);
+    console.log(`   inputTokenAmount: ${tokenAmount || '❌ MISSING'}`);
+
+    if (fromAddr) {
+      console.log('\n✅ SUCCESS: API returns sender wallet address!');
       console.log('   Wallet address can be captured from transactions.');
     } else {
-      console.log('\n⚠️ WARNING: API does NOT return from_address!');
+      console.log('\n⚠️ WARNING: API does NOT return sender wallet address!');
       console.log('   Need alternative method to capture wallet addresses.');
     }
 

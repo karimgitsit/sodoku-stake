@@ -18,17 +18,28 @@ import { createClient } from '@supabase/supabase-js';
 const DRY_RUN = process.argv.includes('--dry-run');
 
 interface TransactionResponse {
-  transaction_id: string;
-  reference: string;
-  status: 'pending' | 'mined' | 'failed';
-  chain: string;
-  network: string;
-  from_address: string;
-  to_address: string;
-  token_amount: string;
-  token: string;
-  created_at: string;
-  updated_at: string;
+  // Live Developer Portal camelCase fields
+  transactionId?: string;
+  transactionHash?: string;
+  transactionStatus?: string;
+  reference?: string;
+  referenceId?: string;
+  fromWalletAddress?: string;
+  recipientAddress?: string;
+  inputToken?: string;
+  inputTokenAmount?: string;
+  network?: string;
+  updatedAt?: string;
+  // OpenAPI / legacy snake_case fallbacks
+  transaction_id?: string;
+  transaction_status?: string;
+  status?: 'pending' | 'mined' | 'failed';
+  from?: string;
+  to?: string;
+  from_address?: string;
+  to_address?: string;
+  token_amount?: string;
+  token?: string;
 }
 
 async function queryTransaction(txId: string): Promise<TransactionResponse | null> {
@@ -131,22 +142,23 @@ async function recoverWallets() {
       continue;
     }
 
-    if (!txData.from_address) {
-      console.log(`   ❌ Transaction has no from_address`);
+    const walletAddress = txData.fromWalletAddress || txData.from || txData.from_address;
+    if (!walletAddress) {
+      console.log(`   ❌ Transaction has no sender wallet address`);
       console.log(`   Response:`, JSON.stringify(txData, null, 2));
       failed++;
       continue;
     }
 
-    console.log(`   ✅ Found wallet: ${txData.from_address}`);
-    recoveredWallets.set(entry.user_id, txData.from_address);
+    console.log(`   ✅ Found wallet: ${walletAddress}`);
+    recoveredWallets.set(entry.user_id, walletAddress);
 
     if (!DRY_RUN) {
       // Update user's wallet address
       const { error } = await supabase
         .from('users')
         .update({ 
-          wallet_address: txData.from_address,
+          wallet_address: walletAddress,
           updated_at: new Date().toISOString(),
         })
         .eq('id', entry.user_id);

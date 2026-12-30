@@ -171,6 +171,21 @@ export function isMiniKitAvailable(): boolean {
 let signInInFlight: Promise<SignedInUser> | null = null;
 
 /**
+ * Silently checks whether a valid session cookie already exists without triggering walletAuth.
+ */
+export async function checkExistingSession(): Promise<SignedInUser | null> {
+  if (typeof window !== 'undefined' && !MiniKit.isInstalled()) {
+    MiniKit.install(APP_ID);
+  }
+  try {
+    const session = await requestJson<{ user: SignedInUser }>('/api/auth/me');
+    return session.ok ? session.data.user : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Returns the signed-in user, asking for a wallet signature only when there is no valid session.
  * Concurrent callers share one attempt. Rejects with an Error whose message can be shown to the user.
  */
@@ -187,6 +202,19 @@ export function ensureSignedIn(): Promise<SignedInUser> {
 }
 
 class SignInError extends Error {}
+
+async function lookupWorldUsername(address: string): Promise<string | undefined> {
+  try {
+    const profile = await withTimeout(
+      MiniKit.getUserByAddress(address),
+      2_000,
+      'Username lookup timed out'
+    );
+    return profile.username || undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 async function signIn(): Promise<SignedInUser> {
   if (!MiniKit.isInstalled()) {
@@ -214,11 +242,13 @@ async function signIn(): Promise<SignedInUser> {
     SIGN_IN_TIMEOUT_MS,
     'World App did not respond. Please try again.'
   );
+  const username = await lookupWorldUsername(data.address);
   return verifySignIn({
     address: data.address,
     message: data.message,
     signature: data.signature,
     previousUserId: getPersistedUserId(),
+    username,
   });
 }
 

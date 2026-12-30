@@ -43,7 +43,11 @@ export function ResultsScreen() {
   const isWinner = gameStatus === 'won';
 
   const handleBackToHome = () => {
-    resetGame();
+    const now = new Date();
+    const today = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-${String(now.getUTCDate()).padStart(2, '0')}`;
+    if (puzzleDate && puzzleDate !== today) {
+      resetGame();
+    }
     setScreen('home');
   };
 
@@ -177,9 +181,9 @@ export function ResultsScreen() {
       {/* Prize Card (Winners) */}
       {isWinner && (
         <div className="bg-gradient-to-br from-success/15 to-success/5 border border-success/30 rounded-2xl p-6 mb-4">
-          <p className="text-sm text-success mb-1">Your Winnings</p>
-          <p className="text-xs text-success/70 mt-2">
-            Automatically sent to your wallet
+          <p className="text-sm font-semibold text-success mb-1">💸 Prize Distribution</p>
+          <p className="text-xs text-success/80">
+            Your share of the prize pool is sent automatically to your wallet after midnight UTC. Check your Profile for updated total earnings.
           </p>
         </div>
       )}
