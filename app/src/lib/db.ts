@@ -726,6 +726,7 @@ export type TaxRate = 0 | 10 | 20;
 
 export interface TaxCalculation {
   taxRate: TaxRate;          // The tax percentage (0, 10, or 20)
+  totalPool: number;         // Everything players paid in, before tax
   taxAmount: number;         // Total tax collected
   prizePool: number;         // Amount available for winners
   prizePerWinner: number;    // Amount each winner receives
@@ -794,6 +795,7 @@ export function calculateTaxBreakdown(totalPlayers: number, numWinners: number, 
 
   return {
     taxRate,
+    totalPool,
     taxAmount,
     prizePool,
     prizePerWinner,
@@ -867,7 +869,7 @@ export async function getTodayStats(date: string = getTodayDate()): Promise<{
     players, 
     winners: winnerCount, 
     extraLives,
-    pool: taxBreakdown.prizePool, 
+    pool: taxBreakdown.totalPool,
     successRate,
     taxRate: taxBreakdown.taxRate,
     prizePerWinner: taxBreakdown.prizePerWinner,
