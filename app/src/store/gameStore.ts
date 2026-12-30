@@ -40,6 +40,7 @@ interface PersistedGameState {
   errorCells: string[]; // Array of "row,col" strings
   gameStatus: GameStatus;
   startTime: number | null;
+  solveTimeSeconds?: number | null;
 }
 
 function saveGameToStorage(state: PersistedGameState): void {
@@ -79,6 +80,7 @@ function clearGameStorage(): void {
 // =============================================================================
 
 const REQUEST_TIMEOUT_MS = 15_000;
+const WRONG_NUMBER_SHOWN_MS = 900;
 
 const CHECK_FAILED_MESSAGE = "Couldn't check that number. Please try again.";
 const PUZZLE_ENDED_MESSAGE = "This day's puzzle has ended. Go to Home for today's puzzle.";
@@ -163,6 +165,7 @@ interface GameState {
   selectedCell: { row: number; col: number } | null;
   notesMode: boolean;
   startTime: number | null;
+  solveTimeSeconds: number | null;
   
   // Server-side puzzle info
   puzzleDate: string | null;
@@ -319,6 +322,7 @@ export const useGameStore = create<GameState>((set, get) => ({
   selectedCell: null,
   notesMode: false,
   startTime: null,
+  solveTimeSeconds: null,
   
   // Server-side puzzle info
   puzzleDate: null,
@@ -373,6 +377,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       puzzleUserId: userId,
       gameEntryId: entryId || null,
       startTime,
+      solveTimeSeconds: null,
       gameStatus: 'playing',
       history: [],
       mistakesCount: 0,
@@ -412,6 +417,7 @@ export const useGameStore = create<GameState>((set, get) => ({
     let errorCellsSet = new Set<string>();
     const gameStatus: GameStatus = status === 'won' ? 'won' : status === 'lost' ? 'lost' : gameLocked ? 'locked' : 'playing';
     let startTime = Date.now();
+    let solveTimeSeconds: number | null = null;
     
     // If we have saved progress for the same game, restore it
     if (savedState && savedState.gameEntryId === entryId) {
@@ -447,6 +453,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       if (savedState.startTime) {
         startTime = savedState.startTime;
       }
+      solveTimeSeconds = savedState.solveTimeSeconds ?? null;
     }
     
     set({
@@ -456,6 +463,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       puzzleUserId: userId,
       gameEntryId: entryId,
       startTime,
+      solveTimeSeconds,
       gameStatus,
       history: [],
       mistakesCount,
@@ -499,6 +507,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       errorCells: Array.from(state.errorCells),
       gameStatus: state.gameStatus,
       startTime: state.startTime,
+      solveTimeSeconds: state.solveTimeSeconds,
     });
   },
 
@@ -542,7 +551,7 @@ export const useGameStore = create<GameState>((set, get) => ({
 
       const correct = ok && data.correct === true;
       if (correct) {
-        set({ gameStatus: 'won' });
+        set({ gameStatus: 'won', solveTimeSeconds: solveTimeSeconds ?? null });
         // Save the winning state
         get().saveProgress();
       }
@@ -562,7 +571,7 @@ export const useGameStore = create<GameState>((set, get) => ({
 
   selectCell: (row, col) => {
     const { puzzle } = get();
-    if (puzzle && !puzzle[row][col].isGiven) {
+    if (puzzle) {
       set({ selectedCell: { row, col } });
     }
   },
@@ -628,6 +637,16 @@ export const useGameStore = create<GameState>((set, get) => ({
     const isSameGame = () =>
       get().puzzle !== null && get().gameEntryId === gameEntryId && get().puzzleDate === puzzleDate;
 
+    const takeBackMove = () => {
+      const reverted = amendMove(get().puzzle!, get().history, moveId, (_, move) => move.previous);
+      set({
+        puzzle: reverted.puzzle,
+        history: reverted.history.filter(move => move.id !== moveId),
+        errorCells: findErrorCells(reverted.puzzle),
+      });
+      get().saveProgress();
+    };
+
     // Validate with server
     let failure: ServerReply = {};
     try {
@@ -648,6 +667,9 @@ export const useGameStore = create<GameState>((set, get) => ({
               maxMistakes: data.maxMistakes ?? get().maxMistakes,
               gameLocked: data.gameLocked ?? get().gameLocked,
             });
+            setTimeout(() => {
+              if (isSameGame()) takeBackMove();
+            }, WRONG_NUMBER_SHOWN_MS);
           }
 
           // Save progress after validation
@@ -664,14 +686,8 @@ export const useGameStore = create<GameState>((set, get) => ({
     if (!isSameGame()) return { correct: false };
 
     // The number was never checked, so take back this move only
-    const reverted = amendMove(get().puzzle!, get().history, moveId, (_, move) => move.previous);
-    set({
-      puzzle: reverted.puzzle,
-      history: reverted.history.filter(move => move.id !== moveId),
-      errorCells: findErrorCells(reverted.puzzle),
-      lastMistakeMessage: CHECK_FAILED_MESSAGE,
-    });
-    get().saveProgress();
+    takeBackMove();
+    set({ lastMistakeMessage: CHECK_FAILED_MESSAGE });
 
     return { correct: false, message: applyRefusal(failure) || CHECK_FAILED_MESSAGE };
   },
@@ -776,6 +792,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       selectedCell: null,
       notesMode: false,
       startTime: null,
+      solveTimeSeconds: null,
       gameStatus: 'not_started',
       history: [],
       puzzleDate: null,

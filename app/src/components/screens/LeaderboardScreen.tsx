@@ -1,6 +1,8 @@
 'use client';
 
 import { useState, useEffect, useCallback } from 'react';
+import { ScreenHeader } from '@/components/ScreenHeader';
+import { useWallet } from '@/components/MiniKitProvider';
 
 type LeaderboardTab = 'fastest' | 'weekly' | 'alltime' | 'streaks';
 
@@ -8,7 +10,6 @@ interface LeaderboardEntry {
   rank: number;
   username: string;
   value: string;
-  isCurrentUser?: boolean;
   subValue?: string;
 }
 
@@ -16,10 +17,24 @@ interface LeaderboardData {
   title: string;
   metric: string;
   data: LeaderboardEntry[];
-  totalCount?: number;
 }
 
+const TABS: { id: LeaderboardTab; label: string }[] = [
+  { id: 'fastest', label: 'Today' },
+  { id: 'weekly', label: 'Week' },
+  { id: 'alltime', label: 'All time' },
+  { id: 'streaks', label: 'Streaks' },
+];
+
+// Left to right: 2nd, 1st, 3rd
+const PODIUM = [
+  { index: 1, className: 'h-[84px] bg-tan' },
+  { index: 0, className: 'h-[118px] bg-[#eab308]' },
+  { index: 2, className: 'h-[62px] bg-[#e2a878]' },
+];
+
 export function LeaderboardScreen() {
+  const { username } = useWallet();
   const [activeTab, setActiveTab] = useState<LeaderboardTab>('fastest');
   const [leaderboardData, setLeaderboardData] = useState<LeaderboardData | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -41,11 +56,7 @@ export function LeaderboardScreen() {
       setLeaderboardData({
         title: data.title,
         metric: data.metric,
-        data: data.data.map((entry: { rank: number; username: string; value: string; subValue?: string }) => ({
-          ...entry,
-          isCurrentUser: false, // TODO: Mark current user when we have auth context
-        })),
-        totalCount: data.totalCount,
+        data: data.data,
       });
     } catch (err) {
       console.error('Failed to fetch leaderboard:', err);
@@ -61,24 +72,6 @@ export function LeaderboardScreen() {
     fetchLeaderboard(activeTab);
   }, [activeTab, fetchLeaderboard]);
 
-  const getRankEmoji = (rank: number) => {
-    switch (rank) {
-      case 1: return '🥇';
-      case 2: return '🥈';
-      case 3: return '🥉';
-      default: return `#${rank}`;
-    }
-  };
-
-  const getTabLabel = (tab: LeaderboardTab): { emoji: string; label: string } => {
-    switch (tab) {
-      case 'fastest': return { emoji: '⚡', label: 'Today' };
-      case 'weekly': return { emoji: '📅', label: 'Week' };
-      case 'alltime': return { emoji: '💰', label: 'All' };
-      case 'streaks': return { emoji: '🔥', label: 'Streaks' };
-    }
-  };
-
   const getEmptyMessage = (tab: LeaderboardTab): string => {
     switch (tab) {
       case 'fastest': return 'No one has solved today\'s puzzle yet. Be the first!';
@@ -88,125 +81,87 @@ export function LeaderboardScreen() {
     }
   };
 
+  const entries = leaderboardData?.data ?? [];
+  const isCurrentUser = (entry: LeaderboardEntry) => username !== null && entry.username === username;
+
   return (
-    <div className="flex flex-col h-full p-4 pb-24 pt-14">
-      {/* Header */}
-      <div className="text-center mb-4">
-        <h1 className="text-2xl font-bold">🏆 Leaderboard</h1>
-        <p className="text-sm text-muted">See how you stack up</p>
+    <div className="screen !justify-start">
+      <ScreenHeader title="Ranks" />
+
+      <div className="grid grid-cols-4 gap-1 rounded-2xl border-3 border-ink bg-tan p-[3px]">
+        {TABS.map(({ id, label }) => (
+          <button
+            key={id}
+            onClick={() => setActiveTab(id)}
+            aria-pressed={activeTab === id}
+            className={`h-11 rounded-[10px] text-sm font-bold transition-colors ${
+              activeTab === id ? 'bg-primary text-white' : 'text-ink'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
       </div>
 
-      {/* Tabs - 4 categories */}
-      <div className="grid grid-cols-4 gap-1 bg-secondary rounded-xl p-1 mb-4">
-        {(['fastest', 'weekly', 'alltime', 'streaks'] as LeaderboardTab[]).map((tab) => {
-          const { emoji, label } = getTabLabel(tab);
-          return (
-            <button
-              key={tab}
-              onClick={() => setActiveTab(tab)}
-              className={`
-                py-2 px-1 rounded-lg text-xs font-medium transition-all text-center flex flex-col items-center justify-center
-                ${activeTab === tab 
-                  ? 'bg-primary text-white shadow-sm' 
-                  : 'text-muted hover:text-foreground'
-                }
-              `}
-            >
-              <span className="text-base leading-none">{emoji}</span>
-              <span className="mt-1">{label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Leaderboard Title */}
-      {leaderboardData && (
-        <div className="flex justify-between items-center mb-3 px-2">
-          <span className="text-sm font-medium">{leaderboardData.title}</span>
-          <span className="text-xs text-muted">{leaderboardData.metric}</span>
+      {isLoading ? (
+        <div className="m-auto h-9 w-9 animate-spin rounded-full border-4 border-tan border-t-ink" role="status" aria-label="Loading" />
+      ) : error ? (
+        <div className="m-auto text-center">
+          <p role="alert" className="mb-4 text-sm text-accent">{error}</p>
+          <button onClick={() => fetchLeaderboard(activeTab)} className="key h-12 bg-tile px-6 text-ink">
+            Try again
+          </button>
         </div>
-      )}
+      ) : entries.length === 0 ? (
+        <p className="m-auto max-w-64 text-center text-ink-soft">{getEmptyMessage(activeTab)}</p>
+      ) : (
+        <>
+          <div className="flex justify-between text-sm text-ink-soft">
+            <span>{leaderboardData?.title}</span>
+            <span>{leaderboardData?.metric}</span>
+          </div>
 
-      {/* Leaderboard List */}
-      <div className="flex-1 overflow-y-auto">
-        {isLoading ? (
-          <div className="flex items-center justify-center h-32">
-            <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>
-          </div>
-        ) : error ? (
-          <div className="flex flex-col items-center justify-center h-32 text-center px-4">
-            <p className="text-accent text-sm mb-2">⚠️ {error}</p>
-            <button 
-              onClick={() => fetchLeaderboard(activeTab)}
-              className="text-xs text-primary hover:underline"
-            >
-              Try again
-            </button>
-          </div>
-        ) : leaderboardData && leaderboardData.data.length > 0 ? (
-          <div className="space-y-2">
-            {leaderboardData.data.map((entry) => (
-              <div
-                key={entry.rank}
-                className={`
-                  flex items-center justify-between p-3 rounded-xl
-                  ${entry.isCurrentUser 
-                    ? 'bg-primary/10 border border-primary/30' 
-                    : 'bg-card border border-border'
-                  }
-                `}
-              >
-                <div className="flex items-center gap-3">
-                  <span className={`text-lg w-8 ${entry.rank <= 3 ? '' : 'text-muted'}`}>
-                    {getRankEmoji(entry.rank)}
-                  </span>
-                  <div className="flex flex-col">
-                    <span className={`font-medium ${entry.isCurrentUser ? 'text-primary' : ''}`}>
-                      @{entry.username}
-                      {entry.isCurrentUser && ' (you)'}
-                    </span>
-                    {entry.subValue && (
-                      <span className="text-xs text-muted">{entry.subValue}</span>
-                    )}
+          <div className="grid grid-cols-3 items-end gap-2 border-b-[6px] border-ink">
+            {PODIUM.map(({ index, className }) => {
+              const entry = entries[index];
+              return entry ? (
+                <div key={index} className="min-w-0 text-center">
+                  <p className="truncate text-[15px] font-bold">@{entry.username}</p>
+                  <p className="text-xl font-bold tracking-tight">{entry.value}</p>
+                  {entry.subValue && <p className="text-xs text-ink-soft">{entry.subValue}</p>}
+                  <div
+                    className={`mt-2 rounded-t-[14px] border-3 border-b-0 border-ink pt-2 text-[34px] leading-none font-bold ${className} ${
+                      isCurrentUser(entry) ? '!bg-primary text-white' : 'text-ink'
+                    }`}
+                  >
+                    {entry.rank}
                   </div>
                 </div>
-                <span className={`font-bold ${entry.isCurrentUser ? 'text-primary' : ''}`}>
-                  {entry.value}
-                </span>
-              </div>
+              ) : (
+                <div key={index} />
+              );
+            })}
+          </div>
+
+          <ol start={4} className="flex flex-col gap-[9px]">
+            {entries.slice(3).map((entry) => (
+              <li
+                key={entry.rank}
+                className={`flex min-h-14 items-center gap-3.5 rounded-[14px] border-3 border-ink px-4 py-1.5 font-bold ${
+                  isCurrentUser(entry) ? 'bg-primary text-white' : 'bg-tile text-ink'
+                }`}
+              >
+                <span className="min-w-5 text-lg">{entry.rank}</span>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate">@{entry.username}</p>
+                  {entry.subValue && <p className="text-xs font-medium">{entry.subValue}</p>}
+                </div>
+                <span className="text-lg">{entry.value}</span>
+              </li>
             ))}
-          </div>
-        ) : (
-          <div className="flex flex-col items-center justify-center h-32 text-center px-4">
-            <p className="text-muted text-sm">{getEmptyMessage(activeTab)}</p>
-          </div>
-        )}
-      </div>
-
-      {/* Stats Footer */}
-      {leaderboardData && leaderboardData.data.length > 0 && (
-        <div className="mt-4 pt-4 border-t border-border">
-          <div className="bg-card border border-border rounded-xl p-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm text-muted">Showing</p>
-                <p className="text-lg font-bold">
-                  {leaderboardData.data.length}
-                  {leaderboardData.totalCount && leaderboardData.totalCount > leaderboardData.data.length 
-                    ? ` of ${leaderboardData.totalCount}` 
-                    : ''
-                  } players
-                </p>
-              </div>
-              <div className="text-right">
-                <p className="text-sm text-muted">Updated</p>
-                <p className="text-sm font-medium text-primary">Just now</p>
-              </div>
-            </div>
-          </div>
-        </div>
+          </ol>
+        </>
       )}
-
     </div>
   );
 }

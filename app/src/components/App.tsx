@@ -11,7 +11,7 @@ import { useWallet } from './MiniKitProvider';
 import { useEffect } from 'react';
 
 export function App() {
-  const { currentScreen, setUserInfo, setTodayStats } = useGameStore();
+  const { currentScreen, gameStatus, setUserInfo } = useGameStore();
   const { user, username } = useWallet();
 
   // Initialize user info from MiniKit when available
@@ -24,9 +24,6 @@ export function App() {
       streak: currentStreak,
       insurance: hasStreakInsurance,
     });
-
-    // Stats will be fetched from API by HomeScreen
-    // Don't set fake mock data here
   }, [setUserInfo, username, user]);
 
   const renderScreen = () => {
@@ -46,13 +43,15 @@ export function App() {
     }
   };
 
+  const isInGame = currentScreen === 'puzzle' && gameStatus !== 'not_started';
+
   return (
     <div className="mobile-frame">
       <div id="app-container" className="flex flex-col h-full bg-background">
-        <main className="flex-1 overflow-y-auto overflow-x-hidden">
+        <main className="flex flex-1 flex-col overflow-y-auto overflow-x-hidden">
           {renderScreen()}
         </main>
-        <BottomNav />
+        {!isInGame && <BottomNav />}
       </div>
     </div>
   );

@@ -4,8 +4,22 @@ import { useGameStore } from '@/store/gameStore';
 import { useState } from 'react';
 import { payRevealFee } from '@/lib/worldcoin';
 import { useWallet } from '@/components/MiniKitProvider';
+import { PaymentSheet } from './PaymentSheet';
+import { ClearIcon, NotesIcon, RevealIcon, UndoIcon } from './Icons';
 
-export function NumberPad() {
+const NUMBERS = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+interface NumberPadProps {
+  onSubmit: () => void;
+  isSubmitting: boolean;
+}
+
+function isBoardComplete(): boolean {
+  const { puzzle, errorCells } = useGameStore.getState();
+  return puzzle !== null && errorCells.size === 0 && puzzle.every(row => row.every(cell => cell.value !== null));
+}
+
+export function NumberPad({ onSubmit, isSubmitting }: NumberPadProps) {
   const { 
     selectCell,
     setNumber, 
@@ -18,7 +32,8 @@ export function NumberPad() {
     puzzle, 
     puzzleUserId,
     puzzleDate,
-    gameLocked
+    gameLocked,
+    gameStatus,
   } = useGameStore();
   
   const { signIn } = useWallet();
@@ -27,13 +42,35 @@ export function NumberPad() {
   const [revealError, setRevealError] = useState<string | null>(null);
   const [isValidating, setIsValidating] = useState(false);
 
-  const isDisabled = !selectedCell || gameLocked;
+  const isDisabled = !selectedCell || gameLocked || gameStatus === 'won';
   
   // Check if selected cell already has a value (reveal would be useless)
   const selectedCellHasValue = selectedCell && puzzle 
     ? puzzle[selectedCell.row][selectedCell.col].value !== null
     : false;
+  const isSelectedCellWrong = selectedCell && puzzle
+    ? puzzle[selectedCell.row][selectedCell.col].hasError
+    : false;
   const isRevealDisabled = isDisabled || selectedCellHasValue;
+  const isComplete = isBoardComplete();
+
+  const countOnBoard = (num: number) =>
+    puzzle?.flat().filter(cell => cell.value === num && !cell.hasError).length ?? 0;
+
+  const handleNumber = async (num: number) => {
+    // A number on the board is already checked, so typing over it could only cost a life
+    if (isDisabled || isValidating || (selectedCellHasValue && !isSelectedCellWrong)) return;
+
+    if (notesMode) {
+      setNumber(num);
+      return;
+    }
+
+    setIsValidating(true);
+    const { correct } = await setNumberWithValidation(num);
+    setIsValidating(false);
+    if (correct && isBoardComplete()) onSubmit();
+  };
 
   const handleHint = () => {
     if (!selectedCell || !puzzle) return;
@@ -80,6 +117,7 @@ export function NumberPad() {
       setNumber(payResult.value, true);
       setShowHintConfirm(false);
       console.log('[Reveal] Cell revealed:', payResult.value);
+      if (isBoardComplete()) onSubmit();
       
     } catch (err) {
       console.error('[Reveal] Error:', err);
@@ -90,154 +128,85 @@ export function NumberPad() {
   };
 
   return (
-    <div className="space-y-3">
-      {/* Reveal Confirmation Modal */}
+    <div className="grid grid-cols-4 gap-x-[9px] gap-y-[13px]">
       {showHintConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="bg-card border border-border rounded-2xl p-6 max-w-sm w-full">
-            <div className="text-center mb-4">
-              <div className="text-4xl mb-3">💡</div>
-              <h3 className="text-lg font-bold mb-2">Reveal Square?</h3>
-              <p className="text-muted text-sm">
-                This will reveal the correct number for the selected cell
-              </p>
-            </div>
-            
-            <div className="bg-warning/10 border border-warning/30 rounded-xl p-3 mb-4">
-              <p className="text-center text-sm font-medium text-warning">
-                Cost: $0.20 USDC
-              </p>
-            </div>
-            
-            {/* Error message */}
-            {revealError && (
-              <div className="bg-accent/10 border border-accent/30 rounded-xl p-3 mb-4">
-                <p className="text-center text-sm text-accent">{revealError}</p>
-              </div>
-            )}
-            
-            <div className="flex gap-3">
-              <button
-                onClick={() => setShowHintConfirm(false)}
-                disabled={isProcessingReveal}
-                className="flex-1 py-3 bg-card border border-border rounded-xl font-medium hover:border-muted transition-all disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={confirmHint}
-                disabled={isProcessingReveal}
-                className={`
-                  flex-1 py-3 rounded-xl font-bold transition-all
-                  ${isProcessingReveal 
-                    ? 'bg-primary/70 cursor-wait animate-pulse' 
-                    : 'bg-primary hover:bg-primary-dark'
-                  }
-                `}
-                style={{ color: '#ffffff' }}
-              >
-                {isProcessingReveal ? '⏳ Processing...' : '💳 Pay & Reveal'}
-              </button>
-            </div>
-          </div>
-        </div>
+        <PaymentSheet
+          title="Reveal this square?"
+          description="We fill in the right number for the square you picked."
+          cost="$0.20"
+          confirmLabel="Reveal it"
+          cancelLabel="Keep trying"
+          isProcessing={isProcessingReveal}
+          error={revealError}
+          onConfirm={confirmHint}
+          onCancel={() => setShowHintConfirm(false)}
+        />
       )}
 
-      {/* Numbers 1-9 */}
-      <div className="grid grid-cols-9 gap-2">
-        {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((num) => (
-          <button
-            key={num}
-            onClick={async () => {
-              if (isDisabled || isValidating) return;
-              
-              // Use validation for non-notes mode
-              if (!notesMode) {
-                setIsValidating(true);
-                await setNumberWithValidation(num);
-                setIsValidating(false);
-              } else {
-                // Notes mode doesn't need validation
-                setNumber(num);
-              }
-            }}
-            disabled={isDisabled || isValidating}
-            className={`
-              aspect-square flex items-center justify-center
-              bg-card border border-border rounded-lg
-              text-xl font-semibold
-              transition-all duration-150
-              ${isDisabled || isValidating ? 'opacity-50 cursor-not-allowed' : 'hover:border-primary active:scale-95 active:bg-primary active:text-white'}
-            `}
-          >
-            {num}
-          </button>
-        ))}
+      <div className="col-span-3 grid grid-cols-3 gap-x-[9px] gap-y-[13px]">
+        {NUMBERS.map((num) => {
+          const isUsedUp = countOnBoard(num) >= 9;
+          return (
+            <button
+              key={num}
+              onClick={() => handleNumber(num)}
+              disabled={isDisabled || isUsedUp}
+              aria-label={isUsedUp ? `${num}, all placed` : `Place ${num}`}
+              className={`key pad-key bg-tile text-[28px] text-ink ${isUsedUp ? 'used-up' : ''}`}
+            >
+              {num}
+            </button>
+          );
+        })}
       </div>
 
-      {/* Action buttons */}
-      <div className="grid grid-cols-4 gap-2">
+      <div className="grid gap-y-[13px]">
         <button
           onClick={undo}
           disabled={gameLocked}
-          className={`
-            flex items-center justify-center gap-1 py-3
-            bg-card border border-border rounded-lg text-sm font-medium
-            transition-all
-            ${gameLocked ? 'opacity-50 cursor-not-allowed' : 'hover:border-primary'}
-          `}
+          className="key pad-key flex flex-col items-center justify-center bg-tan text-xs text-ink"
         >
-          <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M3 7v6h6" />
-            <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13" />
-          </svg>
-          <span>Undo</span>
+          <UndoIcon />
+          Undo
         </button>
-        
         <button
           onClick={clearCell}
           disabled={isDisabled}
-          className={`
-            flex items-center justify-center gap-1 py-3
-            bg-card border border-border rounded-lg text-sm font-medium
-            transition-all
-            ${isDisabled ? 'opacity-50 cursor-not-allowed' : 'hover:border-accent hover:text-accent'}
-          `}
+          className="key pad-key flex flex-col items-center justify-center bg-tan text-xs text-ink"
         >
-          <span>✕</span>
-          <span>Clear</span>
+          <ClearIcon />
+          Clear
         </button>
-        
         <button
           onClick={toggleNotesMode}
-          className={`
-            flex items-center justify-center gap-1 py-3
-            border rounded-lg text-sm font-medium
-            transition-all
-            ${notesMode 
-              ? 'bg-primary text-white border-primary' 
-              : 'bg-card border-border hover:border-primary'
-            }
-          `}
+          aria-pressed={notesMode}
+          className={`key pad-key flex flex-col items-center justify-center text-xs ${
+            notesMode ? 'bg-primary text-white' : 'bg-tan text-ink'
+          }`}
         >
-          <span>✎</span>
-          <span>Notes</span>
+          <NotesIcon />
+          Notes
         </button>
+      </div>
 
+      {isComplete ? (
+        <button
+          onClick={onSubmit}
+          disabled={isSubmitting || isValidating || gameStatus === 'won'}
+          className="key col-span-4 h-[52px] bg-primary text-base text-white"
+        >
+          {gameStatus === 'won' ? 'Solved!' : isSubmitting || isValidating ? 'Checking...' : 'Submit solution'}
+        </button>
+      ) : (
         <button
           onClick={handleHint}
           disabled={isRevealDisabled}
-          className={`
-            flex items-center justify-center gap-1 py-3
-            bg-card border border-border rounded-lg text-sm font-medium
-            transition-all
-            ${isRevealDisabled ? 'opacity-50 cursor-not-allowed' : 'hover:border-warning hover:text-warning'}
-          `}
+          className="key col-span-4 flex h-[52px] items-center justify-center gap-2 bg-amber text-base text-ink"
         >
-          <span>💡</span>
-          <span>Reveal</span>
+          <RevealIcon size={20} />
+          Reveal this square, $0.20
         </button>
-      </div>
+      )}
     </div>
   );
 }

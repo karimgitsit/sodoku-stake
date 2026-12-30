@@ -3,13 +3,17 @@
 import { useGameStore } from '@/store/gameStore';
 import { SudokuGrid } from '@/components/SudokuGrid';
 import { NumberPad } from '@/components/NumberPad';
-import { useEffect, useState } from 'react';
+import { PaymentSheet } from '@/components/PaymentSheet';
+import { BackIcon, HeartIcon } from '@/components/Icons';
+import { useEffect, useRef, useState } from 'react';
 import { payExtraLife } from '@/lib/worldcoin';
 import { useWallet } from '@/components/MiniKitProvider';
 
+const LIVES_SHOWN = 3;
+const SOLVED_BOARD_SHOWN_MS = 2000;
+
 export function PuzzleScreen() {
   const { 
-    puzzle, 
     startTime, 
     gameStatus, 
     setScreen,
@@ -28,11 +32,11 @@ export function PuzzleScreen() {
   
   const { signIn } = useWallet();
   const [elapsedTime, setElapsedTime] = useState('00:00');
-  const [showSuccess, setShowSuccess] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [isPurchasingLife, setIsPurchasingLife] = useState(false);
   const [purchaseError, setPurchaseError] = useState<string | null>(null);
+  const solvedHere = useRef(false);
 
   // Timer
   useEffect(() => {
@@ -50,31 +54,24 @@ export function PuzzleScreen() {
     return () => clearInterval(interval);
   }, [gameStatus, startTime]);
 
+  // Let the solved board show before moving on; a puzzle solved earlier goes straight to its result
+  useEffect(() => {
+    if (gameStatus !== 'won') return;
+    const timer = setTimeout(() => setScreen('results'), solvedHere.current ? SOLVED_BOARD_SHOWN_MS : 0);
+    return () => clearTimeout(timer);
+  }, [gameStatus, setScreen]);
+
   // Submit solution to server for validation
   const handleSubmit = async () => {
-    if (!puzzle || isSubmitting || gameLocked) return;
-    
-    // Check if all cells are filled
-    const allFilled = puzzle.every(row => row.every(cell => cell.value !== null));
-    if (!allFilled) {
-      setSubmitError('Please fill in all cells before submitting!');
-      return;
-    }
+    if (isSubmitting || useGameStore.getState().gameLocked) return;
 
     setIsSubmitting(true);
     setSubmitError(null);
+    solvedHere.current = true;
 
     try {
-      // Submit to server for validation
       const result = await submitSolution();
-      
-      if (result.correct) {
-        setShowSuccess(true);
-        // Navigate to results after celebration
-        setTimeout(() => {
-          setScreen('results');
-        }, 2000);
-      } else {
+      if (!result.correct) {
         setSubmitError(result.message || 'Some cells are incorrect. Keep trying!');
       }
     } catch (error) {
@@ -140,146 +137,76 @@ export function PuzzleScreen() {
     }
   }, [lastMistakeMessage, gameLocked, gameStatus, setLastMistakeMessage]);
 
+  useEffect(() => {
+    if (!submitError) return;
+    const timer = setTimeout(() => setSubmitError(null), 5000);
+    return () => clearTimeout(timer);
+  }, [submitError]);
 
   if (gameStatus === 'not_started') {
     return (
-      <div className="flex flex-col items-center justify-center h-full p-4">
-        <p className="text-muted text-center">
-          {lastMistakeMessage || 'No active puzzle. Go to Home to start playing!'}
-        </p>
-        <button
-          onClick={() => setScreen('home')}
-          className="mt-4 px-6 py-2 bg-primary text-white rounded-lg font-medium"
-        >
-          Go Home
-        </button>
+      <div className="screen">
+        <div className="m-auto text-center">
+          <p className="mb-5 text-ink-soft">
+            {lastMistakeMessage || 'No active puzzle. Go to Home to start playing!'}
+          </p>
+          <button onClick={() => setScreen('home')} className="key h-14 bg-primary px-8 text-lg text-white">
+            Go to Home
+          </button>
+        </div>
       </div>
     );
   }
 
+  const livesLeft = Math.max(0, maxMistakes - mistakesCount);
+  const message = submitError || (gameLocked ? null : lastMistakeMessage);
+
   return (
-    <div className="flex flex-col h-full p-4 pb-24">
-      {/* Success Overlay */}
-      {showSuccess && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/90 animate-celebrate">
-          <div className="text-center">
-            <div className="text-6xl mb-4">🎉</div>
-            <h2 className="text-2xl font-bold text-primary mb-2">Puzzle Solved!</h2>
-            <p className="text-muted">Submitting your solution...</p>
-          </div>
-        </div>
+    <div className="screen !gap-3.5 !px-0 !pb-[calc(env(safe-area-inset-bottom)+22px)]">
+      {message && (
+        <p
+          role="alert"
+          className="pointer-events-none absolute inset-x-3 top-[calc(env(safe-area-inset-top)+12px)] z-10 animate-[fade_0.2s] rounded-[14px] border-3 border-ink bg-tile px-4 py-3 text-center text-sm font-bold text-ink"
+        >
+          {message}
+        </p>
       )}
 
-      {/* Header */}
-      <div className="flex justify-between items-center mb-4">
-        <div>
-          <h2 className="font-bold text-lg">Daily Puzzle</h2>
-          <p className="text-xs text-muted">
-            {puzzleDate && new Date(puzzleDate).toLocaleDateString('en-US', { 
-              month: 'short', 
-              day: 'numeric',
-              year: 'numeric',
-              timeZone: 'UTC'
-            })}
-          </p>
-        </div>
-        
-        <div className="flex items-center gap-4">
-          {/* Mistakes Counter */}
-          <div className="text-center">
-            <p className="text-xs text-muted">Mistakes</p>
-            <p className={`font-bold ${mistakesCount >= maxMistakes - 1 ? 'text-accent' : 'text-foreground'}`}>
-              {mistakesCount}/{maxMistakes}
-            </p>
-          </div>
-          
-          {/* Timer */}
-          <div className="text-right">
-            <p className="text-xs text-muted">Time</p>
-            <p className="font-mono font-bold text-primary">{elapsedTime}</p>
-          </div>
-        </div>
-      </div>
-
-      {/* Mistake Warning Message */}
-      {lastMistakeMessage && !gameLocked && (
-        <div className="mb-3 p-3 bg-warning/10 border border-warning/30 rounded-lg animate-[shake_0.4s_ease-in-out]">
-          <p className="text-sm text-warning text-center font-medium">{lastMistakeMessage}</p>
-        </div>
-      )}
-
-      {/* Game Locked Overlay */}
       {gameLocked && (
-        <div className="mb-4 p-4 bg-accent/10 border-2 border-accent/40 rounded-xl">
-          <div className="text-center">
-            <div className="text-4xl mb-2">😔</div>
-            <h3 className="text-lg font-bold text-accent mb-2">Game Locked</h3>
-            <p className="text-sm text-muted mb-4">
-              You&apos;ve made {mistakesCount} mistakes. Purchase an extra life to continue playing!
-            </p>
-            
-            {purchaseError && (
-              <div className="mb-3 p-2 bg-accent/20 rounded-lg">
-                <p className="text-xs text-accent">{purchaseError}</p>
-              </div>
-            )}
-            
-            <button
-              onClick={handlePurchaseExtraLife}
-              disabled={isPurchasingLife}
-              className={`
-                w-full py-3 rounded-xl font-bold text-lg transition-all
-                ${isPurchasingLife 
-                  ? 'bg-success/70 cursor-wait animate-pulse' 
-                  : 'bg-success hover:bg-success/90 active:scale-98'
-                }
-              `}
-              style={{ color: '#ffffff' }}
-            >
-              {isPurchasingLife ? '⏳ Processing...' : '💚 Buy Extra Life - $0.25'}
-            </button>
-            
-            <p className="text-xs text-muted mt-2">
-              Get one more chance to complete the puzzle
-            </p>
-          </div>
-        </div>
+        <PaymentSheet
+          title="Out of lives"
+          description={`${mistakesCount} mistakes locked the board. One more life picks up exactly where you left off.`}
+          cost="$0.25"
+          confirmLabel="Add a life"
+          cancelLabel="Not now"
+          isProcessing={isPurchasingLife}
+          error={purchaseError}
+          onConfirm={handlePurchaseExtraLife}
+          onCancel={() => setScreen('home')}
+        />
       )}
 
-
-      {/* Sudoku Grid */}
-      <div className="flex-shrink-0 mb-4">
-        <SudokuGrid />
-      </div>
-
-      {/* Number Pad */}
-      <div className="flex-shrink-0 mb-4">
-        <NumberPad />
-      </div>
-
-      {/* Error Message */}
-      {submitError && (
-        <div className="mb-3 p-3 bg-accent/10 border border-accent/30 rounded-lg">
-          <p className="text-sm text-accent text-center">{submitError}</p>
+      <header className="grid grid-cols-3 items-center px-4">
+        <button
+          onClick={() => setScreen('home')}
+          aria-label="Leave puzzle"
+          className="key flex h-[46px] w-12 items-center justify-center bg-tile text-ink"
+        >
+          <BackIcon />
+        </button>
+        <p className="text-center text-[28px] font-bold tracking-tight">{elapsedTime}</p>
+        <div role="img" aria-label={`${livesLeft} lives left`} className="flex justify-end gap-px">
+          {Array.from({ length: LIVES_SHOWN }, (_, i) => (
+            <HeartIcon key={i} filled={i < livesLeft} />
+          ))}
         </div>
-      )}
+      </header>
 
-      {/* Submit Button */}
-      <button
-        onClick={handleSubmit}
-        disabled={isSubmitting}
-        className={`
-          w-full py-3 rounded-xl font-bold text-lg transition-all
-          ${isSubmitting 
-            ? 'bg-primary/70 cursor-wait' 
-            : 'bg-primary hover:bg-primary-dark active:scale-98'
-          }
-        `}
-        style={{ color: '#ffffff' }}
-      >
-        {isSubmitting ? '⏳ Validating...' : '✓ Submit Solution'}
-      </button>
+      <SudokuGrid />
+
+      <div className="px-4">
+        <NumberPad onSubmit={handleSubmit} isSubmitting={isSubmitting} />
+      </div>
     </div>
   );
 }
-

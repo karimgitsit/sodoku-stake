@@ -2,6 +2,9 @@
 
 import { useGameStore } from '@/store/gameStore';
 import { useWallet } from '@/components/MiniKitProvider';
+import { ScreenHeader } from '@/components/ScreenHeader';
+import { StreakTiles } from '@/components/StreakTiles';
+import { FlameIcon } from '@/components/Icons';
 import { useEffect, useState, useRef } from 'react';
 import { payEntryFee, isMiniKitAvailable, requestJson, type SignedInUser } from '@/lib/worldcoin';
 
@@ -87,7 +90,6 @@ export function HomeScreen() {
     currentStreak, 
     hasStreakInsurance,
     todayPlayers,
-    todaySuccessRate,
     prizePool,
     gameStatus: storedGameStatus,
     puzzle: storedPuzzle,
@@ -256,168 +258,91 @@ export function HomeScreen() {
     }
   };
 
+  const isOver = gameStatus === 'won' || gameStatus === 'lost';
+  const isStarted = (gameStatus === 'playing' || gameStatus === 'locked') && puzzle !== null;
+
   const getButtonText = () => {
-    if (gameStatus === 'won') return '✅ Come Back Tomorrow';
-    if (gameStatus === 'locked' && puzzle) return '🔒 Game Locked - Buy Extra Life';
-    if ((gameStatus === 'playing' || gameStatus === 'locked') && puzzle) return '▶️ Continue Playing';
+    if (gameStatus === 'won') return 'Solved. Back tomorrow';
+    if (gameStatus === 'lost') return 'Missed today. Back tomorrow';
+    if (isStarted) return gameStatus === 'locked' ? 'Out of lives. Get one more' : 'Continue puzzle';
     
     switch (step) {
       case 'signing_in':
-        return '🔐 Signing In...';
+        return 'Signing in...';
       case 'paying':
-        return '💳 Processing Payment...';
+        return 'Confirming payment...';
       case 'loading':
-        return '🧩 Loading Puzzle...';
+        return 'Loading puzzle...';
       default:
-        return '🎮 Play Now - $1.00';
+        return 'Play for $1.00';
     }
   };
 
-  const getStatusMessage = () => {
-    switch (gameStatus) {
-      case 'won':
-        return { text: '✅ Solved Today!', color: 'text-success' };
-      case 'lost':
-        return { text: '❌ Missed Today', color: 'text-accent' };
-      case 'locked':
-        return { text: '🔒 Game Locked', color: 'text-accent' };
-      case 'playing':
-        return { text: '🎯 In Progress', color: 'text-warning' };
-      default:
-        return { text: '🆕 Ready to Play', color: 'text-primary' };
+  const getCaption = () => {
+    if (isStarted) return 'Your entry is already paid';
+    if (yesterdayStats && yesterdayStats.prizePerWinner > 0) {
+      return `Yesterday's winners took home $${yesterdayStats.prizePerWinner.toFixed(2)} each`;
     }
+    return 'Winners always break even or profit';
   };
 
-  const status = getStatusMessage();
+  const pool = `$${prizePool.toFixed(2)}`;
+  const poolSize = pool.length <= 6 ? '!text-[56px]' : pool.length <= 7 ? '!text-[46px]' : '!text-[36px]';
 
   // Show MiniKit availability warning (helpful for dev)
   const miniKitAvailable = isMiniKitAvailable();
 
   return (
-    <div className="flex flex-col h-full p-4 pb-24">
-      {/* Header - positioned below notch */}
-      <div className="text-center mb-6 pt-8">
-        <h1 className="text-3xl font-bold mb-1">🧩 Sodoku Stake</h1>
-        <p className="text-muted text-sm">Daily Sudoku with Real Stakes</p>
-      </div>
+    <div className="screen">
+      <ScreenHeader title="Sodoku Stake" />
 
       {/* Dev Mode Warning */}
       {!miniKitAvailable && process.env.NODE_ENV === 'development' && (
-        <div className="mb-3 p-2 bg-warning/10 border border-warning/30 rounded-lg">
-          <p className="text-xs text-warning text-center">
-            ⚠️ Dev Mode: Running outside World App (payments mocked)
-          </p>
-        </div>
+        <p className="text-center text-xs text-ink-soft">Dev mode: outside World App, payments are mocked</p>
       )}
 
-      {/* Today's Status Card */}
-      <div className="bg-card border border-border rounded-2xl p-4 mb-4">
-        <div className="flex justify-between items-center mb-4">
-          <span className="text-muted text-sm">Today&apos;s Puzzle</span>
-          <span className={`font-semibold ${status.color}`}>{status.text}</span>
+      <div className="tile-board">
+        <div className="tile col-span-2 row-span-2 !text-sm">
+          <span className="text-[15px] font-semibold">Prize pool</span>
+          <strong className={`money !leading-tight !tracking-tighter ${poolSize}`}>{pool}</strong>
+          split at midnight UTC
         </div>
-
-        {/* Stats Grid */}
-        <div className="grid grid-cols-3 gap-4 mb-4">
-          <div className="text-center">
-            <p className="text-2xl font-bold">{todayPlayers > 0 ? todayPlayers : '0'}</p>
-            <p className="text-xs text-muted">Players Today</p>
-          </div>
-          <div className="text-center">
-            <p className="text-2xl font-bold">
-              {yesterdayStats ? `${yesterdayStats.failureRate}%` : '--'}
-            </p>
-            <p className="text-xs text-muted">Failed Yesterday</p>
-          </div>
-          <div className="text-center">
-            <p className="text-2xl font-bold text-success">${prizePool.toFixed(2)}</p>
-            <p className="text-xs text-muted">Prize Pool</p>
-          </div>
+        <div className="tile">
+          <strong>{todayPlayers}</strong>
+          players in
         </div>
-
-        {/* Timer */}
-        <div className="text-center py-2 border-t border-border">
-          <p className="text-xs text-muted mb-1">Time Remaining</p>
-          <p className="text-xl font-mono font-bold text-primary">{timeRemaining}</p>
+        <div className="tile">
+          <strong>{yesterdayStats ? `${yesterdayStats.failureRate}%` : '--'}</strong>
+          missed yesterday
+        </div>
+        <div className="tile">
+          <strong className="flex items-center gap-0.5">
+            <FlameIcon />
+            {currentStreak}
+          </strong>
+          day streak
+        </div>
+        <div className="tile col-span-2">
+          <strong className="!text-[34px]">{timeRemaining || '--:--:--'}</strong>
+          until it closes
         </div>
       </div>
 
-      {/* Streak Card */}
-      <div className="bg-card border border-border rounded-2xl p-4 mb-4">
-        <div className="flex items-center justify-between">
-          <div>
-            <p className="text-sm text-muted">Current Streak</p>
-            <p className="text-2xl font-bold streak-badge">🔥 {currentStreak} days</p>
-          </div>
-          {hasStreakInsurance && (
-            <div className="bg-success/10 border border-success/30 rounded-lg px-3 py-2">
-              <p className="text-xs text-success font-medium">🛡️ Insurance Active</p>
-              <p className="text-[10px] text-success/70">50% loss protection</p>
-            </div>
-          )}
-          {!hasStreakInsurance && currentStreak > 0 && currentStreak < 7 && (
-            <div className="text-right">
-              <p className="text-xs text-muted">{7 - currentStreak} days to insurance</p>
-              <div className="w-24 h-2 bg-border rounded-full mt-1">
-                <div 
-                  className="h-full bg-primary rounded-full transition-all"
-                  style={{ width: `${(currentStreak / 7) * 100}%` }}
-                />
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
+      <StreakTiles streak={currentStreak} isInsured={hasStreakInsurance} />
 
-      {/* Play Button */}
-      <button
-        onClick={handlePlayClick}
-        disabled={gameStatus === 'won' || gameStatus === 'lost' || step !== 'idle'}
-        className={`
-          w-full py-4 rounded-2xl font-bold text-lg transition-all duration-200
-          ${gameStatus === 'won' || gameStatus === 'lost'
-            ? 'bg-success/20 text-success cursor-not-allowed' 
-            : step !== 'idle'
-            ? 'bg-primary cursor-wait animate-pulse'
-            : (gameStatus === 'playing' || gameStatus === 'locked') && puzzle
-            ? 'bg-success active:scale-98'
-            : 'bg-primary active:scale-98'
-          }
-        `}
-        style={{ color: (gameStatus === 'won' || gameStatus === 'lost') ? undefined : '#ffffff' }}
-      >
-        {getButtonText()}
-      </button>
-
-      {/* Entry Fee Info */}
-      <p className="text-center text-xs text-muted mt-3">
-        {(gameStatus === 'playing' || gameStatus === 'locked') && puzzle 
-          ? 'Continue your game - no additional payment required'
-          : 'Entry fee: $1.00 USDC • Winners always break even or profit'
-        }
-      </p>
-
-      {/* Error Message */}
-      {step === 'idle' && (error || signInError) && (
-        <div className="mt-2 p-3 bg-accent/10 border border-accent/30 rounded-lg">
-          <p className="text-xs text-accent text-center">{error || signInError}</p>
-        </div>
-      )}
-
-      {/* Yesterday's Result */}
-      <div className="mt-auto pt-4">
-        <div className="bg-card/50 border border-border rounded-xl p-3">
-          <p className="text-xs text-muted mb-1">Yesterday&apos;s Result</p>
-          {yesterdayStats && yesterdayStats.prizePerWinner > 0 ? (
-            <p className="text-sm">
-              <span className="text-muted">{yesterdayStats.failureRate}% failed</span>
-              <span className="mx-2">•</span>
-              <span className="text-success">Winners earned ${yesterdayStats.prizePerWinner.toFixed(2)} each</span>
-            </p>
-          ) : (
-            <p className="text-sm text-muted">No results yet — be the first to play!</p>
-          )}
-        </div>
+      <div>
+        <button
+          onClick={handlePlayClick}
+          disabled={isOver || step !== 'idle'}
+          className={`key h-[72px] w-full !rounded-[20px] text-[22px] ${isOver ? 'bg-tan text-ink' : 'bg-primary text-white'}`}
+        >
+          {getButtonText()}
+        </button>
+        {step === 'idle' && (error || signInError) ? (
+          <p role="alert" className="mt-4 text-center text-sm font-medium text-accent">{error || signInError}</p>
+        ) : (
+          <p className="mt-4 text-center text-sm text-ink-soft">{getCaption()}</p>
+        )}
       </div>
     </div>
   );

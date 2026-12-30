@@ -1,7 +1,14 @@
 'use client';
 
 import { useGameStore } from '@/store/gameStore';
+import { ScreenHeader } from '@/components/ScreenHeader';
+import { StreakTiles } from '@/components/StreakTiles';
+import { ShareIcon } from '@/components/Icons';
 import { useEffect, useState } from 'react';
+
+function formatSolveTime(seconds: number): string {
+  return `${Math.floor(seconds / 60).toString().padStart(2, '0')}:${(seconds % 60).toString().padStart(2, '0')}`;
+}
 
 export function ResultsScreen() {
   const { 
@@ -9,6 +16,7 @@ export function ResultsScreen() {
     puzzleDate,
     currentStreak,
     hasStreakInsurance,
+    solveTimeSeconds,
     setScreen,
     resetGame,
   } = useGameStore();
@@ -67,170 +75,55 @@ export function ResultsScreen() {
     }
   };
 
-  // Show pending results screen while waiting
-  if (!resultsReady) {
-    return (
-      <div className="flex flex-col h-full p-4 pb-24">
-        {/* Success Header */}
-        <div className="text-center py-8">
-          <div className="text-6xl mb-4">✅</div>
-          <h1 className="text-3xl font-bold mb-2 text-primary">
-            Puzzle Submitted!
-          </h1>
-          <p className="text-muted">
-            Your solution has been recorded
-          </p>
-        </div>
+  const title = !resultsReady ? 'Nice work' : isWinner ? 'You won!' : 'Better luck tomorrow';
 
-        {/* Countdown Card */}
-        <div className="bg-gradient-to-br from-primary/10 to-primary/5 border border-primary/30 rounded-2xl p-6 mb-4">
-          <div className="text-center">
-            <p className="text-sm text-muted mb-2">Results will be announced in</p>
-            <p className="text-5xl font-mono font-bold text-primary mb-3">
-              {timeRemaining}
-            </p>
-            <p className="text-xs text-muted">
-              When the day ends at midnight UTC
-            </p>
-          </div>
-        </div>
-
-        {/* Explanation Card */}
-        <div className="bg-card border border-border rounded-2xl p-4 mb-4">
-          <h3 className="text-sm font-semibold mb-3 flex items-center gap-2">
-            <span>🎯</span>
-            <span>How it works</span>
-          </h3>
-          
-          <div className="space-y-3 text-sm text-muted">
-            <div className="flex items-start gap-3">
-              <span className="text-primary font-bold">1.</span>
-              <p>All players submit their solutions throughout the day</p>
-            </div>
-            <div className="flex items-start gap-3">
-              <span className="text-primary font-bold">2.</span>
-              <p>At midnight UTC, submissions close and results are calculated</p>
-            </div>
-            <div className="flex items-start gap-3">
-              <span className="text-primary font-bold">3.</span>
-              <p>Prize pool is split among winners (tax adjusted so you always profit)</p>
-            </div>
-            <div className="flex items-start gap-3">
-              <span className="text-primary font-bold">4.</span>
-              <p>Winnings are automatically sent to your wallet</p>
-            </div>
-          </div>
-        </div>
-
-        {/* Current Streak */}
-        <div className="bg-card border border-border rounded-2xl p-4 mb-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm text-muted">Your Streak</p>
-              <p className="text-2xl font-bold streak-badge">
-                🔥 {currentStreak} days
-              </p>
-            </div>
-            {hasStreakInsurance && (
-              <div className="text-right">
-                <p className="text-xs text-green-400">🛡️ Insurance Active</p>
-                <p className="text-xs text-muted">50% loss protection</p>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Notification hint */}
-        <div className="bg-card/50 border border-border rounded-xl p-3 mb-4">
-          <p className="text-xs text-muted text-center">
-            🔔 We&apos;ll notify you when results are ready
-          </p>
-        </div>
-
-        {/* Back Button */}
-        <div className="mt-auto">
-          <button
-            onClick={handleBackToHome}
-            className="w-full py-3 bg-card border border-border rounded-xl font-medium hover:border-primary transition-all"
-          >
-            ← Back to Home
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  // Show final results when ready
   return (
-    <div className="flex flex-col h-full p-4 pb-24">
-      {/* Result Header */}
-      <div className="text-center py-8">
-        <div className="text-6xl mb-4">
-          {isWinner ? '🎉' : '😔'}
-        </div>
-        <h1 className={`text-3xl font-bold mb-2 ${isWinner ? 'text-success' : 'text-accent'}`}>
-          {isWinner ? 'You Won!' : 'Better Luck Tomorrow'}
-        </h1>
-        <p className="text-muted">
-          {isWinner 
-            ? 'You solved the puzzle'
-            : 'The puzzle deadline has passed'}
-        </p>
-      </div>
+    <div className="screen">
+      <ScreenHeader title={title} />
 
-      {/* Prize Card (Winners) */}
       {isWinner && (
-        <div className="bg-gradient-to-br from-success/15 to-success/5 border border-success/30 rounded-2xl p-6 mb-4">
-          <p className="text-sm font-semibold text-success mb-1">💸 Prize Distribution</p>
-          <p className="text-xs text-success/80">
-            Your share of the prize pool is sent automatically to your wallet after midnight UTC. Check your Profile for updated total earnings.
-          </p>
-        </div>
-      )}
-
-      {/* Insurance Refund (Losers with insurance) */}
-      {!isWinner && hasStreakInsurance && (
-        <div className="bg-gradient-to-br from-primary/15 to-primary/5 border border-primary/30 rounded-2xl p-6 mb-4">
-          <p className="text-sm text-primary mb-1">🛡️ Streak Insurance Applied</p>
-          <p className="text-xs text-primary/70 mt-2">
-            Your 7+ day streak saved you 50%!
-          </p>
-        </div>
-      )}
-
-      {/* Streak Update */}
-      <div className="bg-card border border-border rounded-2xl p-4 mb-4">
-        <div className="flex items-center justify-between">
-          <div>
-            <p className="text-sm text-muted">Your Streak</p>
-            <p className="text-2xl font-bold streak-badge">
-              🔥 {currentStreak} days
-            </p>
-          </div>
-          {hasStreakInsurance && (
-            <div className="text-right">
-              <p className="text-xs text-success">🛡️ Insurance Active</p>
-              <p className="text-xs text-muted">50% loss protection</p>
+        <div className="tile-board" role="img" aria-label="Solved">
+          {[...'SOLVED'].map((letter) => (
+            <div key={letter} className="tile">
+              <strong className="money !text-[76px]">{letter}</strong>
             </div>
-          )}
+          ))}
+          <div className="tile col-span-3">
+            <strong className="!text-[42px]">
+              {solveTimeSeconds !== null ? formatSolveTime(solveTimeSeconds) : 'Done'}
+            </strong>
+            {solveTimeSeconds !== null ? 'your time' : 'puzzle complete'}
+          </div>
         </div>
+      )}
+
+      <div className="text-center text-[15px] leading-snug text-ink-soft">
+        {!resultsReady ? (
+          <>
+            <strong className="block text-[34px] leading-tight tracking-tight text-foreground">{timeRemaining}</strong>
+            until the pool is split and sent to your wallet. We&apos;ll notify you.
+          </>
+        ) : isWinner ? (
+          'Your share of the prize pool is sent to your wallet automatically. Check your Profile for your updated earnings.'
+        ) : hasStreakInsurance ? (
+          'The puzzle has closed, but your streak insurance saved you 50% of your entry.'
+        ) : (
+          "The puzzle has closed. There's a new one waiting."
+        )}
       </div>
 
-      {/* Action Buttons */}
-      <div className="mt-auto space-y-3">
+      <StreakTiles streak={currentStreak} isInsured={hasStreakInsurance} />
+
+      <div className="grid grid-cols-2 gap-3 pb-1.5">
+        <button onClick={handleBackToHome} className="key h-16 bg-tile text-lg text-ink">
+          Home
+        </button>
         <button
           onClick={handleShare}
-          className="w-full py-3 bg-card border border-border rounded-xl font-medium hover:border-primary transition-all flex items-center justify-center gap-2"
+          className="key flex h-16 items-center justify-center gap-2 bg-primary text-lg text-white"
         >
-          <span>📤</span>
-          <span>Share Results</span>
-        </button>
-        
-        <button
-          onClick={handleBackToHome}
-          className="w-full py-3 bg-primary text-white rounded-xl font-bold hover:bg-primary-dark transition-all"
-        >
-          ← Back to Home
+          <ShareIcon />
+          Share
         </button>
       </div>
     </div>
