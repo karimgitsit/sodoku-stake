@@ -13,11 +13,70 @@ import { getServerClient } from './supabase';
 // CONFIGURATION
 // =============================================================================
 
-const WORLD_APP_ID = process.env.NEXT_PUBLIC_APP_ID || '';
-const WORLD_API_KEY = process.env.WORLD_API_KEY || process.env.DEV_PORTAL_API_KEY || ''; // API key from Developer Portal
-
 // World App Notification API endpoint
-const NOTIFICATION_API_URL = 'https://developer.worldcoin.org/api/v2/minikit/send-notification';
+export const NOTIFICATION_API_URL = 'https://developer.worldcoin.org/api/v2/minikit/send-notification';
+
+// World API limits (https://docs.world.org/api-reference/developer-portal/send-notification)
+export const MAX_NOTIFICATION_TITLE_LENGTH = 30;
+export const MAX_NOTIFICATION_MESSAGE_LENGTH = 200;
+export const MAX_WALLETS_PER_BATCH = 1000;
+
+function getWorldNotificationConfig() {
+  return {
+    appId: (process.env.NEXT_PUBLIC_APP_ID || '').trim(),
+    apiKey: (process.env.WORLD_API_KEY || process.env.DEV_PORTAL_API_KEY || '').trim(),
+  };
+}
+
+/**
+ * Build a World App mini-app deeplink accepted by /api/v2/minikit/send-notification.
+ * World rejects relative paths like "/" or "/?screen=profile" with HTTP 400.
+ */
+export function buildMiniAppPath(appId: string, path?: string): string {
+  const trimmed = (path || '').trim();
+  if (/^(worldapp|worldid):\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  const base = `worldapp://mini-app?app_id=${encodeURIComponent(appId)}`;
+  if (!trimmed || trimmed === '/') {
+    return base;
+  }
+  const normalizedPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  return `${base}&path=${encodeURIComponent(normalizedPath)}`;
+}
+
+/**
+ * Truncate notification copy to World's character limits without splitting
+ * surrogate pairs (e.g. emojis).
+ */
+export function truncateNotificationText(text: string, maxLength: number): string {
+  if (maxLength <= 0) return '';
+  if (text.length <= maxLength) return text;
+  if (maxLength === 1) return '…';
+
+  let out = '';
+  for (const ch of Array.from(text)) {
+    if (out.length + ch.length > maxLength - 1) break;
+    out += ch;
+  }
+  return `${out.trimEnd()}…`;
+}
+
+function formatWorldApiError(status: number, bodyText: string): string {
+  const trimmed = bodyText.trim();
+  if (!trimmed) return `API error: ${status}`;
+  try {
+    const parsed = JSON.parse(trimmed) as { code?: string; detail?: string; attribute?: string | null };
+    if (parsed && (parsed.code || parsed.detail)) {
+      const codePart = parsed.code ? ` (${parsed.code}${parsed.attribute ? ` on ${parsed.attribute}` : ''})` : '';
+      const detailPart = parsed.detail ? `: ${parsed.detail}` : '';
+      return `API error ${status}${codePart}${detailPart}`.slice(0, 500);
+    }
+  } catch {
+    // Non-JSON error body; fall back to raw text
+  }
+  return `API error ${status}: ${trimmed}`.slice(0, 500);
+}
 
 // =============================================================================
 // TYPES
@@ -29,7 +88,8 @@ export type NotificationType =
   | 'referral'
   | 'deadline'
   | 'reengagement'
-  | 'results';
+  | 'results'
+  | 'announcement';
 
 export type NotificationSubtype = 
   // Streak Risk
@@ -62,7 +122,9 @@ export type NotificationSubtype =
   // Results
   | 'daily_summary'
   | 'prize_sent'
-  | 'weekly_summary';
+  | 'weekly_summary'
+  // Announcements
+  | 'product_update';
 
 export interface NotificationTemplate {
   title: string;
@@ -99,6 +161,21 @@ export interface SendNotificationResult {
   success: boolean;
   notificationId?: string;
   error?: string;
+  deepLink?: string;
+}
+
+export interface WorldNotificationItemResult {
+  walletAddress: string;
+  sent: boolean;
+  reason?: string;
+}
+
+export interface WorldBatchNotificationResult {
+  success: boolean;
+  status?: number;
+  results: WorldNotificationItemResult[];
+  error?: string;
+  miniAppPath?: string;
 }
 
 // =============================================================================
@@ -267,16 +344,18 @@ async function isNotificationCategoryEnabled(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const db = supabase as any;
   
-  const categoryColumns: Record<NotificationType, string> = {
+  const categoryColumns: Record<NotificationType, string | null> = {
     streak_risk: 'notify_streak_risk',
     achievement: 'notify_achievements',
     referral: 'notify_referrals',
     deadline: 'notify_reminders',
     reengagement: 'notify_reminders',
     results: 'notify_results',
+    announcement: null,
   };
   
   const column = categoryColumns[type];
+  if (!column) return true;
   
   const { data: user } = await db
     .from('users')
@@ -315,66 +394,211 @@ async function recordNotificationSent(
 // NOTIFICATION SENDING
 // =============================================================================
 
+interface WorldNotificationApiResponse {
+  success?: boolean;
+  status?: number;
+  id?: string;
+  detail?: string;
+  code?: string;
+  result?: Array<{
+    walletAddress?: string;
+    wallet_address?: string;
+    sent?: boolean;
+    reason?: string;
+  }>;
+}
+
 /**
- * Send a notification to a user via World App
- * 
- * @param walletAddress - User's wallet address (World App uses this to route notifications)
- * @param title - Notification title
- * @param body - Notification body
- * @param miniAppPath - Deep link path within the mini app (e.g., '/?screen=results')
+ * Send a notification to one or more wallets via World App's API.
+ * Automatically chunks above World's 1,000-wallet batch limit, builds a valid
+ * `worldapp://mini-app?app_id=...` deeplink, enforces World's 30/200 char limits,
+ * and returns per-wallet delivery results.
  */
-async function sendToWorldApp(
+export async function sendBatchToWorldApp(
+  walletAddresses: string[],
+  title: string,
+  body: string,
+  miniAppPath?: string,
+  overrides?: {
+    appId?: string;
+    apiKey?: string;
+    fetchImpl?: typeof fetch;
+  }
+): Promise<WorldBatchNotificationResult> {
+  const config = getWorldNotificationConfig();
+  const appId = (overrides?.appId ?? config.appId).trim();
+  const apiKey = (overrides?.apiKey ?? config.apiKey).trim();
+  const fetchFn = overrides?.fetchImpl ?? fetch;
+
+  if (!apiKey) {
+    console.warn('[Notifications] No WORLD_API_KEY / DEV_PORTAL_API_KEY set - skipping notification');
+    return { success: false, results: [], error: 'API key not configured' };
+  }
+
+  if (!appId) {
+    console.warn('[Notifications] No NEXT_PUBLIC_APP_ID set - skipping notification');
+    return { success: false, results: [], error: 'App ID not configured' };
+  }
+
+  // Deduplicate wallets case-insensitively while preserving order
+  const seen = new Set<string>();
+  const uniqueWallets: string[] = [];
+  for (const raw of walletAddresses) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    uniqueWallets.push(trimmed);
+  }
+
+  if (uniqueWallets.length === 0) {
+    return { success: false, results: [], error: 'No wallet addresses provided' };
+  }
+
+  const resolvedPath = buildMiniAppPath(appId, miniAppPath);
+  const safeTitle = truncateNotificationText(title, MAX_NOTIFICATION_TITLE_LENGTH);
+  const safeMessage = truncateNotificationText(body, MAX_NOTIFICATION_MESSAGE_LENGTH);
+
+  const allResults: WorldNotificationItemResult[] = [];
+  let lastStatus: number | undefined;
+  let lastError: string | undefined;
+
+  for (let i = 0; i < uniqueWallets.length; i += MAX_WALLETS_PER_BATCH) {
+    const chunk = uniqueWallets.slice(i, i + MAX_WALLETS_PER_BATCH);
+
+    try {
+      const response = await fetchFn(NOTIFICATION_API_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          app_id: appId,
+          wallet_addresses: chunk,
+          title: safeTitle,
+          message: safeMessage,
+          mini_app_path: resolvedPath,
+        }),
+      });
+
+      lastStatus = response.status;
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        const formattedError = formatWorldApiError(response.status, errorText);
+        console.error('[Notifications] API error:', formattedError);
+        lastError = formattedError;
+        for (const walletAddress of chunk) {
+          allResults.push({ walletAddress, sent: false, reason: formattedError });
+        }
+        continue;
+      }
+
+      const rawText = await response.text();
+      let parsed: WorldNotificationApiResponse = {};
+      if (rawText) {
+        try {
+          parsed = JSON.parse(rawText) as WorldNotificationApiResponse;
+        } catch {
+          parsed = {};
+        }
+      }
+
+      if (parsed.success === false) {
+        const err = formatWorldApiError(response.status, rawText);
+        console.error('[Notifications] API returned success=false:', err);
+        lastError = err;
+        for (const walletAddress of chunk) {
+          allResults.push({ walletAddress, sent: false, reason: err });
+        }
+        continue;
+      }
+
+      if (Array.isArray(parsed.result) && parsed.result.length > 0) {
+        const byWallet = new Map<string, WorldNotificationItemResult>();
+        for (const item of parsed.result) {
+          const addr = (item.walletAddress || item.wallet_address || '').trim();
+          if (!addr) continue;
+          byWallet.set(addr.toLowerCase(), {
+            walletAddress: addr,
+            sent: item.sent !== false,
+            reason: item.reason,
+          });
+        }
+        for (const walletAddress of chunk) {
+          const matched = byWallet.get(walletAddress.toLowerCase());
+          if (matched) {
+            allResults.push(matched);
+          } else {
+            // Preserve wallets World omitted from result as unconfirmed/not sent
+            allResults.push({ walletAddress, sent: false, reason: 'No delivery status returned' });
+          }
+        }
+      } else {
+        for (const walletAddress of chunk) {
+          allResults.push({ walletAddress, sent: true });
+        }
+      }
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : 'Unknown error';
+      console.error('[Notifications] Failed to send:', error);
+      lastError = errMsg;
+      for (const walletAddress of chunk) {
+        allResults.push({ walletAddress, sent: false, reason: errMsg });
+      }
+    }
+  }
+
+  const anySent = allResults.some((item) => item.sent);
+  return {
+    success: anySent,
+    status: lastStatus,
+    results: allResults,
+    error: anySent ? undefined : lastError,
+    miniAppPath: resolvedPath,
+  };
+}
+
+/**
+ * Send a notification to a single user via World App.
+ *
+ * @param walletAddress - User's wallet address (World App uses this to route notifications)
+ * @param title - Notification title (auto-truncated to 30 chars)
+ * @param body - Notification body (auto-truncated to 200 chars)
+ * @param miniAppPath - Relative path (e.g. '/?screen=profile') or full worldapp:// deeplink
+ */
+export async function sendToWorldApp(
   walletAddress: string,
   title: string,
   body: string,
   miniAppPath?: string
 ): Promise<SendNotificationResult> {
-  if (!WORLD_API_KEY) {
-    console.warn('[Notifications] No WORLD_API_KEY set - skipping notification');
-    return { success: false, error: 'API key not configured' };
-  }
-  
-  if (!WORLD_APP_ID) {
-    console.warn('[Notifications] No WORLD_APP_ID set - skipping notification');
-    return { success: false, error: 'App ID not configured' };
-  }
-  
-  try {
-    const response = await fetch(NOTIFICATION_API_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${WORLD_API_KEY}`,
-      },
-      body: JSON.stringify({
-        app_id: WORLD_APP_ID,
-        wallet_addresses: [walletAddress],
-        title,
-        message: body,
-        mini_app_path: miniAppPath || '/',
-      }),
-    });
-    
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error('[Notifications] API error:', response.status, errorText);
-      return { success: false, error: `API error: ${response.status}` };
-    }
-    
-    const result = await response.json();
-    
-    return {
-      success: true,
-      notificationId: result.id || 'sent',
-    };
-    
-  } catch (error) {
-    console.error('[Notifications] Failed to send:', error);
+  const batch = await sendBatchToWorldApp([walletAddress], title, body, miniAppPath);
+  const item = batch.results[0];
+
+  if (batch.error) {
     return {
       success: false,
-      error: error instanceof Error ? error.message : 'Unknown error',
+      error: batch.error,
+      deepLink: batch.miniAppPath,
     };
   }
+
+  if (item && !item.sent) {
+    return {
+      success: false,
+      error: item.reason ? `Not delivered: ${item.reason}` : 'Not delivered (user may not have opted in)',
+      deepLink: batch.miniAppPath,
+    };
+  }
+
+  return {
+    success: true,
+    notificationId: 'sent',
+    deepLink: batch.miniAppPath,
+  };
 }
 
 /**
@@ -389,7 +613,8 @@ async function logNotification(
   body: string,
   variant: string,
   result: SendNotificationResult,
-  triggerData?: NotificationData
+  triggerData?: NotificationData,
+  deepLink?: string
 ): Promise<string | null> {
   const supabase = getServerClient();
   
@@ -406,6 +631,7 @@ async function logNotification(
       notification_subtype: subtype,
       title,
       body,
+      deep_link: deepLink || result.deepLink || null,
       variant,
       status: result.success ? 'sent' : 'failed',
       sent_at: result.success ? new Date().toISOString() : null,
@@ -512,14 +738,15 @@ export async function sendNotification(
   const title = interpolateTemplate(template.title, data);
   const body = interpolateTemplate(template.body, data);
   
-  // Determine deep link
+  // Determine deep link (converted to worldapp://mini-app?app_id=... by sendToWorldApp)
   const deepLinks: Record<NotificationType, string> = {
-    streak_risk: '/?screen=home',
+    streak_risk: '/',
     achievement: '/?screen=profile',
     referral: '/?screen=profile',
-    deadline: '/?screen=puzzle',
-    reengagement: '/?screen=home',
-    results: '/?screen=results',
+    deadline: '/',
+    reengagement: '/',
+    results: '/?screen=profile',
+    announcement: '/',
   };
   const deepLink = options?.deepLink || deepLinks[type];
   
@@ -536,7 +763,8 @@ export async function sendNotification(
     body,
     template.variant,
     result,
-    data
+    data,
+    result.deepLink || deepLink
   );
   
   // Record rate limit timestamp if successful

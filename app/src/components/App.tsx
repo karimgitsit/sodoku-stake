@@ -11,8 +11,16 @@ import { useWallet } from './MiniKitProvider';
 import { useEffect } from 'react';
 
 export function App() {
-  const { currentScreen, gameStatus, puzzle, setUserInfo } = useGameStore();
+  const { currentScreen, gameStatus, puzzle, setScreen, setUserInfo } = useGameStore();
   const { user, username } = useWallet();
+
+  // Support deep links from push notifications (e.g., /?screen=profile)
+  useEffect(() => {
+    const screen = new URLSearchParams(window.location.search).get('screen');
+    if (screen === 'home' || screen === 'leaderboard' || screen === 'profile') {
+      setScreen(screen);
+    }
+  }, [setScreen]);
 
   // Initialize user info from MiniKit when available
   useEffect(() => {

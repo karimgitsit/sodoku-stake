@@ -44,15 +44,16 @@ async function sendPrizeNotification(
   username: string,
   prizeAmount: number
 ): Promise<boolean> {
-  const apiKey = process.env.WORLD_API_KEY;
+  const apiKey = process.env.WORLD_API_KEY || process.env.DEV_PORTAL_API_KEY;
   const appId = process.env.NEXT_PUBLIC_APP_ID;
   
   if (!apiKey || !appId) {
-    console.log('   ⚠️  Notification skipped - WORLD_API_KEY or APP_ID not set');
+    console.log('   ⚠️  Notification skipped - WORLD_API_KEY / DEV_PORTAL_API_KEY or APP_ID not set');
     return false;
   }
   
   try {
+    const miniAppPath = `worldapp://mini-app?app_id=${encodeURIComponent(appId)}&path=${encodeURIComponent('/?screen=profile')}`;
     const response = await fetch(NOTIFICATION_API_URL, {
       method: 'POST',
       headers: {
@@ -64,13 +65,24 @@ async function sendPrizeNotification(
         wallet_addresses: [walletAddress],
         title: '💸 Prize sent!',
         message: `${username || 'Hey'}, $${prizeAmount.toFixed(2)} USDC is on its way to your wallet. Congrats!`,
-        mini_app_path: '/?screen=profile',
+        mini_app_path: miniAppPath,
       }),
     });
     
+    const rawText = await response.text();
     if (!response.ok) {
-      console.log(`   ⚠️  Notification failed: ${response.status}`);
+      console.log(`   ⚠️  Notification failed: ${response.status} ${rawText.slice(0, 200)}`);
       return false;
+    }
+
+    try {
+      const parsed = JSON.parse(rawText) as { success?: boolean; result?: Array<{ sent?: boolean; reason?: string }> };
+      if (parsed.success === false || parsed.result?.[0]?.sent === false) {
+        console.log(`   ⚠️  Notification not delivered: ${parsed.result?.[0]?.reason || rawText.slice(0, 200)}`);
+        return false;
+      }
+    } catch {
+      // Non-JSON 200 response
     }
     
     return true;
