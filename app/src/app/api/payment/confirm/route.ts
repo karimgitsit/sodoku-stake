@@ -3,6 +3,7 @@ import {
   getOrCreateUser,
   createGameEntry,
   generateVariantSeed,
+  getUserById,
   getUserEntry,
   getUserEntryByTransaction,
   recordReveal,
@@ -346,6 +347,13 @@ async function handleEntryPayment(paymentRef: PaymentReferenceRow, transactionId
     );
   }
 
+  // Creating the entry updates the streak in the database, so the earlier read is out of date.
+  const updatedUser = await getUserById(user.id).catch((error) => {
+    console.error('[Payment] Could not read the updated streak:', error);
+    return null;
+  });
+  const { current_streak, longest_streak, has_streak_insurance } = updatedUser ?? user;
+
   console.log(`[Payment] Entry confirmed: user=${user.id.substring(0, 16)}..., date=${puzzleDate}`);
 
   return NextResponse.json({
@@ -356,9 +364,9 @@ async function handleEntryPayment(paymentRef: PaymentReferenceRow, transactionId
     difficulty,
     entryId: entry.id,
     userStats: {
-      currentStreak: user.current_streak || 0,
-      longestStreak: user.longest_streak || 0,
-      hasStreakInsurance: user.has_streak_insurance || false,
+      currentStreak: current_streak || 0,
+      longestStreak: longest_streak || 0,
+      hasStreakInsurance: has_streak_insurance || false,
     },
   });
 }
